@@ -1,0 +1,10 @@
+{
+  "id": "gitea-browser",
+  "name": "Gitea Browser",
+  "description": "Browse and manage self-hosted Gitea pull requests, issues, diffs, and project boards, and launch Paseo agents from them.",
+  "icon": "assets/gitea.png",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.23.0"
+  }
+}
