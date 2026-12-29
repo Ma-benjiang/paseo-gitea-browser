@@ -1,13 +1,19 @@
-import { useRpc, type PluginHostProps } from "@getpaseo/plugin/client";
+import {
+  useRpc,
+  useWorkspace,
+  type PluginHostProps,
+  type PluginSurfaceProps,
+} from "@getpaseo/plugin/client";
 import { Icon, Modal, TextInput } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import {
   ActivityIndicator,
   Image,
   Pressable,
   Text,
   View,
+  type GestureResponderEvent,
   type StyleProp,
   type ViewStyle,
 } from "react-native";
@@ -24,6 +30,19 @@ import {
   type Verdict,
 } from "../shared/protocol";
 import { avatarQueue, giteaKeys, unwrapResult } from "./api";
+import {
+  borderAccent,
+  hairline,
+  hoverFill,
+  isHovered,
+  pressedFill,
+  RADIUS,
+  selectedFill,
+  softLabelColors,
+  softStateColors,
+  softToneColors,
+  type SemanticTone,
+} from "./design";
 
 type Theme = PluginHostProps["theme"];
 
@@ -38,7 +57,7 @@ export function fontSizes(theme: Theme) {
   };
 }
 
-export function toneColor(theme: Theme, tone: "default" | "good" | "bad" | "warn" | "muted" | "accent"): string {
+export function toneColor(theme: Theme, tone: SemanticTone): string {
   switch (tone) {
     case "good":
       return theme.colors.statusSuccess;
@@ -71,7 +90,11 @@ export function stateToneColor(theme: Theme, tone: Tone): string {
 export function stateIconName(task: Pick<Task, "merged" | "state" | "draft" | "url">): string {
   const tone = toneOf(task);
   if (!isPull(task)) return tone === "open" ? "CircleDot" : "CircleCheck";
-  return tone === "merged" ? "GitMerge" : tone === "draft" ? "GitPullRequestDraft" : "GitPullRequest";
+  return tone === "merged"
+    ? "GitMerge"
+    : tone === "draft"
+      ? "GitPullRequestDraft"
+      : "GitPullRequest";
 }
 
 export function fullTime(at: number): string {
@@ -100,18 +123,40 @@ export function relativeTime(at: number, now = Date.now()): string {
   return seconds <= 0 ? `${count} ${label}前` : `${count} ${label}后`;
 }
 
-export const VERDICT: Record<Verdict, { text: string; icon: string; tone: "good" | "bad" | "muted" | "warn" }> = {
-  approved: { text: "Approved", icon: "CircleCheck", tone: "good" },
-  changes: { text: "Changes requested", icon: "CircleX", tone: "bad" },
-  commented: { text: "Commented", icon: "MessageSquare", tone: "muted" },
-  waiting: { text: "Review pending", icon: "Clock", tone: "warn" },
+export function shortRelativeTime(at: number, now = Date.now()): string {
+  if (!Number.isFinite(at)) return "";
+  const seconds = Math.max(0, Math.round((now - at) / 1000));
+  if (seconds < 60) return "刚刚";
+  const units: [number, string][] = [
+    [31_536_000, "y"],
+    [2_592_000, "mo"],
+    [86_400, "d"],
+    [3_600, "h"],
+    [60, "m"],
+  ];
+  const [size, suffix] = units.find(([length]) => seconds >= length) ?? [60, "m"];
+  return `${Math.max(1, Math.trunc(seconds / size))}${suffix}`;
+}
+
+export const VERDICT: Record<
+  Verdict,
+  { text: string; icon: string; tone: "good" | "bad" | "muted" | "warn" }
+> = {
+  approved: { text: "已批准", icon: "CircleCheck", tone: "good" },
+  changes: { text: "需修改", icon: "CircleX", tone: "bad" },
+  commented: { text: "已评论", icon: "MessageSquare", tone: "muted" },
+  waiting: { text: "待 Review", icon: "Clock", tone: "warn" },
 };
 
 export function reviewSummary(reviewers: Reviewer[]): {
   text: string;
   tone: "good" | "bad" | "muted" | "warn";
   icon: string;
+  empty: boolean;
 } {
+  if (reviewers.length === 0) {
+    return { text: "", tone: "muted", icon: "CircleMinus", empty: true };
+  }
   const has = (verdict: Verdict) => reviewers.some((entry) => entry.verdict === verdict);
   const verdict: Verdict | null = has("changes")
     ? "changes"
@@ -122,26 +167,38 @@ export function reviewSummary(reviewers: Reviewer[]): {
         : has("commented")
           ? "commented"
           : null;
-  return verdict ? VERDICT[verdict] : { text: "无", tone: "muted", icon: "CircleMinus" };
+  return verdict
+    ? { ...VERDICT[verdict], empty: false }
+    : { text: "", tone: "muted", icon: "CircleMinus", empty: true };
 }
 
-export const CHECK: Record<CheckState, { text: string; icon: string; tone: "good" | "bad" | "warn" | "muted" }> = {
-  success: { text: "Passed", icon: "CircleCheck", tone: "good" },
-  failure: { text: "Failed", icon: "CircleX", tone: "bad" },
-  pending: { text: "Running", icon: "Clock", tone: "warn" },
-  skipped: { text: "Skipped", icon: "CircleMinus", tone: "muted" },
+export const CHECK: Record<
+  CheckState,
+  { text: string; icon: string; tone: "good" | "bad" | "warn" | "muted" }
+> = {
+  success: { text: "通过", icon: "CircleCheck", tone: "good" },
+  failure: { text: "失败", icon: "CircleX", tone: "bad" },
+  pending: { text: "运行中", icon: "Clock", tone: "warn" },
+  skipped: { text: "已跳过", icon: "CircleMinus", tone: "muted" },
 };
 
 export function checkSummary(checks: Check[]): {
   text: string;
   icon: string;
   tone: "good" | "bad" | "warn" | "muted";
+  empty: boolean;
 } {
   const count = (state: CheckState) => checks.filter((check) => check.state === state).length;
-  if (checks.length === 0) return { text: "无", icon: "CircleMinus", tone: "muted" };
-  if (count("failure")) return { ...CHECK.failure, text: `${count("failure")} failed` };
-  if (count("pending")) return { ...CHECK.pending, text: `${count("pending")} running` };
-  return { ...CHECK.success, text: `${count("success")} passed` };
+  if (checks.length === 0) {
+    return { text: "", icon: "CircleMinus", tone: "muted", empty: true };
+  }
+  if (count("failure")) {
+    return { ...CHECK.failure, text: `${count("failure")} 失败`, empty: false };
+  }
+  if (count("pending")) {
+    return { ...CHECK.pending, text: `${count("pending")} 运行中`, empty: false };
+  }
+  return { ...CHECK.success, text: `${count("success")} 通过`, empty: false };
 }
 
 export function mergeSummary(
@@ -149,12 +206,12 @@ export function mergeSummary(
   facts: PullFacts,
 ): { text: string; tone: "good" | "warn" | "bad" | "muted" | "accent"; ready: boolean } {
   const tone = toneOf(task);
-  if (tone === "merged") return { text: TONE_TEXT.merged, tone: "accent", ready: false };
-  if (tone === "closed") return { text: TONE_TEXT.closed, tone: "bad", ready: false };
-  if (tone === "draft") return { text: "Draft", tone: "muted", ready: false };
+  if (tone === "merged") return { text: "已合并", tone: "accent", ready: false };
+  if (tone === "closed") return { text: "已关闭", tone: "bad", ready: false };
+  if (tone === "draft") return { text: "草稿", tone: "muted", ready: false };
   return facts.mergeable
-    ? { text: "Mergeable", tone: "good", ready: true }
-    : { text: "Not mergeable", tone: "warn", ready: false };
+    ? { text: "可合并", tone: "good", ready: true }
+    : { text: "不可合并", tone: "warn", ready: false };
 }
 
 export function ActionButton({
@@ -163,6 +220,7 @@ export function ActionButton({
   icon,
   afterIcon,
   variant = "outline",
+  pill = true,
   size = "md",
   disabled = false,
   loading = false,
@@ -174,33 +232,19 @@ export function ActionButton({
   label?: string;
   icon?: string;
   afterIcon?: string;
-  variant?: "primary" | "outline" | "ghost" | "danger";
+  variant?: "primary" | "secondary" | "tinted" | "outline" | "ghost" | "danger";
+  pill?: boolean;
   size?: "sm" | "md";
   disabled?: boolean;
   loading?: boolean;
   accessibilityLabel?: string;
-  onPress: () => void;
+  onPress: (event: GestureResponderEvent) => void;
   style?: StyleProp<ViewStyle>;
 }) {
   const fs = fontSizes(theme);
-  const bg =
-    variant === "primary"
-      ? theme.colors.accent
-      : variant === "danger"
-        ? theme.colors.statusDanger
-        : variant === "outline"
-          ? theme.colors.surface2
-          : "transparent";
-  const fg =
-    variant === "primary"
-      ? theme.colors.accentForeground
-      : variant === "danger"
-        ? theme.colors.surface0
-        : theme.colors.foreground;
-  const borderColor =
-    variant === "outline" ? theme.colors.border : "transparent";
+  const tinted = softToneColors(theme, "accent");
   const isIconOnly = !label;
-  const height = size === "sm" ? 28 : 34;
+  const height = size === "sm" ? 28 : 32;
 
   return (
     <Pressable
@@ -209,117 +253,625 @@ export function ActionButton({
       accessibilityState={{ disabled: disabled || loading }}
       disabled={disabled || loading}
       onPress={onPress}
-      style={({ pressed }) => [
-        {
-          minHeight: height,
-          minWidth: isIconOnly ? height : undefined,
-          paddingHorizontal: isIconOnly ? 6 : size === "sm" ? 9 : 12,
-          borderRadius: 7,
-          backgroundColor: bg,
-          borderWidth: variant === "outline" ? 1 : 0,
-          borderColor,
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "center",
-          gap: 6,
-          opacity: disabled ? 0.45 : pressed ? 0.78 : 1,
-        },
-        style,
-      ]}
+      style={(state) => {
+        const hovered = isHovered(state);
+        const pressed = state.pressed;
+        const bg =
+          variant === "primary"
+            ? theme.colors.accent
+            : variant === "danger"
+              ? theme.colors.statusDanger
+              : variant === "secondary"
+                ? theme.colors.surface2
+                : variant === "tinted"
+                  ? pressed
+                    ? selectedFill(theme)
+                    : tinted.bg
+                  : variant === "outline"
+                    ? pressed
+                      ? pressedFill(theme)
+                      : hovered
+                        ? hoverFill(theme)
+                        : "transparent"
+                    : pressed
+                      ? pressedFill(theme)
+                      : hovered
+                        ? hoverFill(theme)
+                        : "transparent";
+        const borderColor =
+          variant === "outline" ? borderAccent(theme) : "transparent";
+        return [
+          {
+            height,
+            minHeight: height,
+            width: isIconOnly ? height : undefined,
+            paddingHorizontal: isIconOnly ? 0 : size === "sm" ? 10 : 14,
+            borderRadius: pill ? RADIUS.pill : RADIUS.sm,
+            backgroundColor: bg,
+            borderWidth: variant === "outline" ? 1 : 0,
+            borderColor,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 6,
+            opacity: disabled ? 0.5 : pressed ? 0.82 : 1,
+          },
+          style,
+        ];
+      }}
     >
-      {loading ? (
-        <ActivityIndicator size="small" color={fg} />
-      ) : icon ? (
-        <Icon name={icon} size={size === "sm" ? 13 : 15} color={fg} />
-      ) : null}
-      {label ? (
-        <Text
-          numberOfLines={1}
-          style={{
-            color: fg,
-            fontSize: size === "sm" ? fs.sm : fs.base,
-            fontWeight: variant === "primary" || variant === "danger" ? "600" : "500",
-          }}
-        >
-          {label}
-        </Text>
-      ) : null}
-      {afterIcon && !loading ? (
-        <Icon name={afterIcon} size={12} color={fg} />
-      ) : null}
+      {(state) => {
+        const hovered = isHovered(state);
+        const fg =
+          variant === "primary"
+            ? theme.colors.accentForeground
+            : variant === "danger"
+              ? theme.colors.surface0
+              : variant === "tinted"
+                ? tinted.fg
+                : variant === "ghost"
+                  ? hovered
+                    ? theme.colors.foreground
+                    : theme.colors.foregroundMuted
+                  : theme.colors.foreground;
+        return (
+          <>
+            {loading ? (
+              <ActivityIndicator size="small" color={fg} />
+            ) : icon ? (
+              <Icon name={icon} size={size === "sm" ? 14 : 15} color={fg} />
+            ) : null}
+            {label ? (
+              <Text
+                numberOfLines={1}
+                style={{
+                  color: fg,
+                  fontSize: size === "sm" ? fs.sm : fs.base,
+                  fontWeight: "500",
+                }}
+              >
+                {label}
+              </Text>
+            ) : null}
+            {afterIcon && !loading ? <Icon name={afterIcon} size={12} color={fg} /> : null}
+          </>
+        );
+      }}
     </Pressable>
   );
+}
+
+export function StatusPill({
+  theme,
+  icon,
+  dotColor,
+  label,
+  tone = "muted",
+  onPress,
+  accessibilityLabel,
+  leading,
+}: {
+  theme: Theme;
+  icon?: string;
+  dotColor?: string;
+  label: string;
+  tone?: SemanticTone;
+  onPress?: (event: GestureResponderEvent) => void;
+  accessibilityLabel?: string;
+  leading?: ReactNode;
+}) {
+  const fs = fontSizes(theme);
+  const colors = softToneColors(theme, tone);
+  const inner = (
+    <>
+      {leading}
+      {dotColor ? (
+        <View
+          style={{
+            width: 6,
+            height: 6,
+            borderRadius: 3,
+            backgroundColor: dotColor,
+          }}
+        />
+      ) : icon ? (
+        <Icon name={icon} size={12} color={colors.fg} />
+      ) : null}
+      <Text
+        numberOfLines={1}
+        style={{
+          color: colors.fg,
+          fontSize: fs.sm - 0.5,
+          fontWeight: "400",
+        }}
+      >
+        {label}
+      </Text>
+    </>
+  );
+
+  const hasBorder = colors.border !== "transparent";
+  const baseStyle: ViewStyle = {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 8,
+    paddingVertical: 2.5,
+    borderRadius: RADIUS.pill,
+    borderWidth: hasBorder ? 1 : 0,
+    borderColor: colors.border,
+    backgroundColor: colors.bg,
+    maxWidth: 220,
+  };
+
+  if (onPress) {
+    return (
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={accessibilityLabel ?? label}
+        onPress={onPress}
+        style={(state) => [
+          baseStyle,
+          { opacity: state.pressed ? 0.72 : isHovered(state) ? 0.88 : 1 },
+        ]}
+      >
+        {inner}
+      </Pressable>
+    );
+  }
+
+  return <View style={baseStyle}>{inner}</View>;
 }
 
 export function StateBadge({
   theme,
   task,
+  compact = false,
 }: {
   theme: Theme;
   task: Pick<Task, "merged" | "state" | "draft" | "url">;
+  compact?: boolean;
 }) {
   const fs = fontSizes(theme);
   const tone = toneOf(task);
-  const color = stateToneColor(theme, tone);
+  const colors = softStateColors(theme, tone);
+  const hasBorder = colors.border !== "transparent";
   return (
     <View
       style={{
         flexDirection: "row",
         alignItems: "center",
         gap: 4,
-        paddingHorizontal: 7,
-        paddingVertical: 2,
-        borderRadius: 999,
-        backgroundColor: theme.colors.surface2,
-        borderWidth: 1,
-        borderColor: color,
+        paddingHorizontal: compact ? 7 : 8,
+        paddingVertical: compact ? 2 : 3,
+        borderRadius: RADIUS.pill,
+        backgroundColor: colors.bg,
+        borderWidth: hasBorder ? 1 : 0,
+        borderColor: colors.border,
       }}
     >
-      <Icon name={stateIconName(task)} size={12} color={color} />
-      <Text style={{ color, fontSize: fs.sm, fontWeight: "600" }}>{TONE_TEXT[tone]}</Text>
+      <Icon name={stateIconName(task)} size={compact ? 11 : 12} color={colors.fg} />
+      <Text
+        style={{
+          color: colors.fg,
+          fontSize: fs.sm,
+          fontWeight: "400",
+        }}
+      >
+        {TONE_TEXT[tone]}
+      </Text>
     </View>
   );
 }
 
-function labelColors(color: string, theme: Theme): { bg: string; fg: string; border: string } {
-  const hex = color.replace(/^#/, "");
-  if (/^[0-9a-f]{6}$/i.test(hex)) {
-    const r = parseInt(hex.slice(0, 2), 16);
-    const g = parseInt(hex.slice(2, 4), 16);
-    const b = parseInt(hex.slice(4, 6), 16);
-    const bright = r * 0.299 + g * 0.587 + b * 0.114 > 150;
-    return {
-      bg: `#${hex}`,
-      fg: bright ? "#1b1c1d" : "#ffffff",
-      border: `#${hex}`,
-    };
-  }
-  return {
-    bg: theme.colors.surface2,
-    fg: theme.colors.foreground,
-    border: theme.colors.border,
-  };
-}
-
 export function LabelChip({ theme, label }: { theme: Theme; label: Label }) {
   const fs = fontSizes(theme);
-  const colors = labelColors(label.color, theme);
+  const colors = softLabelColors(label.color, theme);
   return (
     <View
       style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 5,
         paddingHorizontal: 7,
-        paddingVertical: 1,
-        borderRadius: 999,
+        paddingVertical: 1.5,
+        borderRadius: RADIUS.pill,
         backgroundColor: colors.bg,
-        borderWidth: 1,
-        borderColor: colors.border,
         maxWidth: 150,
       }}
     >
-      <Text numberOfLines={1} style={{ color: colors.fg, fontSize: fs.sm - 1, fontWeight: "500" }}>
+      <View
+        style={{
+          width: 6,
+          height: 6,
+          borderRadius: 3,
+          backgroundColor: colors.dot,
+        }}
+      />
+      <Text
+        numberOfLines={1}
+        style={{ color: colors.fg, fontSize: fs.sm - 0.5, fontWeight: "400" }}
+      >
         {label.name}
       </Text>
     </View>
+  );
+}
+
+export function LabelDot({ theme, label }: { theme: Theme; label: Label }) {
+  const fs = fontSizes(theme);
+  const colors = softLabelColors(label.color, theme);
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 4,
+        maxWidth: 96,
+      }}
+    >
+      <View
+        style={{
+          width: 6,
+          height: 6,
+          borderRadius: 3,
+          backgroundColor: colors.dot,
+        }}
+      />
+      <Text
+        numberOfLines={1}
+        style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm - 1, fontWeight: "400" }}
+      >
+        {label.name}
+      </Text>
+    </View>
+  );
+}
+
+export function UnderlineTabs<T extends string>({
+  theme,
+  options,
+  value,
+  onChange,
+}: {
+  theme: Theme;
+  options: readonly { value: T; label: string; count?: number }[];
+  value: T;
+  onChange: (next: T) => void;
+}) {
+  const fs = fontSizes(theme);
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 18,
+        borderBottomWidth: 1,
+        borderBottomColor: hairline(theme),
+      }}
+    >
+      {options.map((opt) => {
+        const active = opt.value === value;
+        return (
+          <Pressable
+            key={opt.value}
+            accessibilityRole="tab"
+            accessibilityState={{ selected: active }}
+            onPress={() => onChange(opt.value)}
+            style={(state) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 5,
+              paddingBottom: 9,
+              paddingTop: 2,
+              marginBottom: -1,
+              borderBottomWidth: 2,
+              borderBottomColor: active ? theme.colors.foreground : "transparent",
+              opacity: state.pressed ? 0.72 : isHovered(state) ? 0.88 : 1,
+            })}
+          >
+            <Text
+              numberOfLines={1}
+              style={{
+                color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                fontSize: fs.sm,
+                fontWeight: active ? "500" : "400",
+              }}
+            >
+              {opt.label}
+            </Text>
+            {opt.count !== undefined ? (
+              <Text
+                style={{
+                  color: theme.colors.foregroundMuted,
+                  fontSize: fs.sm - 1,
+                  fontWeight: "400",
+                }}
+              >
+                {opt.count}
+              </Text>
+            ) : null}
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+}
+
+export function SegmentedControl<T extends string>({
+  theme,
+  options,
+  value,
+  onChange,
+  size = "sm",
+  fullWidth = false,
+}: {
+  theme: Theme;
+  options: readonly { value: T; label: string; icon?: string; count?: number }[];
+  value: T;
+  onChange: (next: T) => void;
+  size?: "sm" | "md";
+  fullWidth?: boolean;
+}) {
+  const fs = fontSizes(theme);
+  const height = size === "sm" ? 28 : 32;
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 2,
+        padding: 2,
+        minHeight: height,
+        borderRadius: RADIUS.pill,
+        borderWidth: 1,
+        borderColor: hairline(theme),
+        backgroundColor: theme.colors.surface1,
+        alignSelf: fullWidth ? "stretch" : "flex-start",
+      }}
+    >
+      {options.map((opt) => {
+        const active = opt.value === value;
+        return (
+          <Pressable
+            key={opt.value}
+            accessibilityRole="tab"
+            accessibilityState={{ selected: active }}
+            onPress={() => onChange(opt.value)}
+            style={(state) => ({
+              flex: fullWidth ? 1 : undefined,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 5,
+              minHeight: height - 4,
+              paddingHorizontal: size === "sm" ? 10 : 12,
+              borderRadius: RADIUS.pill,
+              backgroundColor: active
+                ? theme.colors.surface2
+                : state.pressed
+                  ? pressedFill(theme)
+                  : isHovered(state)
+                    ? hoverFill(theme)
+                    : "transparent",
+            })}
+          >
+            {opt.icon ? (
+              <Icon
+                name={opt.icon}
+                size={size === "sm" ? 13 : 14}
+                color={active ? theme.colors.foreground : theme.colors.foregroundMuted}
+              />
+            ) : null}
+            <Text
+              numberOfLines={1}
+              style={{
+                color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                fontSize: size === "sm" ? fs.sm : fs.base,
+                fontWeight: active ? "500" : "400",
+              }}
+            >
+              {opt.label}
+            </Text>
+            {opt.count !== undefined ? (
+              <Text
+                style={{
+                  color: theme.colors.foregroundMuted,
+                  fontSize: fs.sm - 1,
+                  fontWeight: "400",
+                }}
+              >
+                {opt.count}
+              </Text>
+            ) : null}
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+}
+
+export function CheckboxIndicator({
+  theme,
+  checked,
+}: {
+  theme: Theme;
+  checked: boolean;
+}) {
+  return (
+    <View
+      style={{
+        width: 16,
+        height: 16,
+        borderRadius: 4,
+        borderWidth: 1,
+        borderColor: checked ? theme.colors.accent : borderAccent(theme),
+        backgroundColor: checked ? theme.colors.accent : "transparent",
+        alignItems: "center",
+        justifyContent: "center",
+      }}
+    >
+      {checked ? <Icon name="Check" size={11} color={theme.colors.accentForeground} /> : null}
+    </View>
+  );
+}
+
+export function RadioIndicator({
+  theme,
+  selected,
+  color,
+}: {
+  theme: Theme;
+  selected: boolean;
+  color?: string;
+}) {
+  const activeColor = color ?? theme.colors.accent;
+  return (
+    <View
+      style={{
+        width: 16,
+        height: 16,
+        borderRadius: 8,
+        borderWidth: 1.5,
+        borderColor: selected ? activeColor : borderAccent(theme),
+        alignItems: "center",
+        justifyContent: "center",
+      }}
+    >
+      {selected ? (
+        <View
+          style={{
+            width: 8,
+            height: 8,
+            borderRadius: 4,
+            backgroundColor: activeColor,
+          }}
+        />
+      ) : null}
+    </View>
+  );
+}
+
+export function LiveWorkspacePill({
+  theme,
+  hostId,
+  workspaceId,
+  navigation,
+  labelOverride,
+  compact = false,
+  subtle = false,
+}: {
+  theme: Theme;
+  hostId: string;
+  workspaceId: string;
+  navigation?: PluginSurfaceProps["navigation"];
+  labelOverride?: string;
+  compact?: boolean;
+  subtle?: boolean;
+}) {
+  const fs = fontSizes(theme);
+  const indicator = useWorkspace(workspaceId, (w) => w.indicator);
+  const wsTitle = useWorkspace(workspaceId, (w) => w.title || w.name);
+
+  if (indicator === null && wsTitle === null) return null;
+
+  let tone: SemanticTone = "good";
+  let statusText = "打开工作区";
+  let subtleText = "工作区";
+  switch (indicator) {
+    case "running":
+      tone = "accent";
+      statusText = "Agent 运行中";
+      subtleText = "运行中";
+      break;
+    case "needs_input":
+    case "attention":
+      tone = "warn";
+      statusText = "等待确认";
+      subtleText = "待确认";
+      break;
+    case "waiting":
+      tone = "warn";
+      statusText = "等待中";
+      subtleText = "等待中";
+      break;
+    case "failed":
+      tone = "bad";
+      statusText = "运行异常";
+      subtleText = "异常";
+      break;
+    default:
+      tone = "good";
+      statusText = "打开工作区";
+      subtleText = "工作区";
+      break;
+  }
+
+  const label = labelOverride ?? (subtle ? subtleText : compact ? statusText : statusText);
+  const dotColor = toneColor(theme, tone);
+  const openWs = navigation
+    ? (event?: GestureResponderEvent) => {
+        event?.stopPropagation?.();
+        navigation.openWorkspace({
+          workspaceId,
+          serverId: hostId,
+          ...(navigation.supportsFocusHost ? { focusHost: true } : {}),
+        });
+      }
+    : undefined;
+
+  if (subtle) {
+    return (
+      <Pressable
+        disabled={!openWs}
+        accessibilityRole="button"
+        accessibilityLabel={`${wsTitle ?? "工作区"}：${statusText}`}
+        onPress={openWs}
+        style={(state) => ({
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
+          paddingHorizontal: 5,
+          paddingVertical: 1.5,
+          borderRadius: RADIUS.pill,
+          backgroundColor: state.pressed
+            ? pressedFill(theme)
+            : isHovered(state)
+              ? hoverFill(theme)
+              : "transparent",
+        })}
+      >
+        <View
+          style={{
+            width: 6,
+            height: 6,
+            borderRadius: 3,
+            backgroundColor: dotColor,
+          }}
+        />
+        <Text
+          numberOfLines={1}
+          style={{
+            color: theme.colors.foregroundMuted,
+            fontSize: fs.sm - 1,
+            fontWeight: "400",
+          }}
+        >
+          {label}
+        </Text>
+      </Pressable>
+    );
+  }
+
+  return (
+    <StatusPill
+      theme={theme}
+      dotColor={dotColor}
+      tone={tone}
+      label={label}
+      accessibilityLabel={`${wsTitle ?? "工作区"}：${statusText}`}
+      onPress={openWs}
+    />
   );
 }
 
@@ -368,7 +920,7 @@ export function UserAvatar({
         borderRadius: size / 2,
         backgroundColor: theme.colors.surface2,
         borderWidth: 1,
-        borderColor: theme.colors.border,
+        borderColor: hairline(theme),
         alignItems: "center",
         justifyContent: "center",
       }}
@@ -377,7 +929,7 @@ export function UserAvatar({
         style={{
           color: theme.colors.foregroundMuted,
           fontSize: Math.max(9, Math.floor(size * 0.52)),
-          fontWeight: "600",
+          fontWeight: "500",
         }}
       >
         {(user.login || "?").slice(0, 1).toUpperCase()}
@@ -408,7 +960,7 @@ export function AvatarStack({
         </View>
       ))}
       {users.length > 4 ? (
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm, marginLeft: 4 }}>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm - 1, marginLeft: 4 }}>
           +{users.length - 4}
         </Text>
       ) : null}
@@ -428,6 +980,7 @@ export function ErrorBanner({
   actionLabel?: string;
 }) {
   const fs = fontSizes(theme);
+  const colors = softToneColors(theme, "bad");
   return (
     <View
       accessibilityRole="alert"
@@ -435,15 +988,16 @@ export function ErrorBanner({
         flexDirection: "row",
         alignItems: "center",
         gap: 10,
-        padding: 12,
-        borderRadius: 8,
-        backgroundColor: theme.colors.surface1,
-        borderWidth: 1,
-        borderColor: theme.colors.statusDanger,
+        paddingHorizontal: 12,
+        paddingVertical: 10,
+        borderRadius: RADIUS.md,
+        backgroundColor: colors.bg,
       }}
     >
-      <Icon name="TriangleAlert" size={16} color={theme.colors.statusDanger} />
-      <Text style={{ flex: 1, color: theme.colors.statusDanger, fontSize: fs.sm }}>{message}</Text>
+      <Icon name="TriangleAlert" size={16} color={colors.fg} />
+      <Text style={{ flex: 1, color: colors.fg, fontSize: fs.sm, fontWeight: "400" }}>
+        {message}
+      </Text>
       {onRetry ? (
         <ActionButton theme={theme} label={actionLabel} size="sm" onPress={onRetry} />
       ) : null}
@@ -463,21 +1017,23 @@ export function WarningBanner({
   onAction?: () => void;
 }) {
   const fs = fontSizes(theme);
+  const colors = softToneColors(theme, "warn");
   return (
     <View
       style={{
         flexDirection: "row",
         alignItems: "center",
         gap: 10,
-        padding: 12,
-        borderRadius: 8,
-        backgroundColor: theme.colors.surface1,
-        borderWidth: 1,
-        borderColor: theme.colors.statusWarning,
+        paddingHorizontal: 12,
+        paddingVertical: 10,
+        borderRadius: RADIUS.md,
+        backgroundColor: colors.bg,
       }}
     >
-      <Icon name="TriangleAlert" size={16} color={theme.colors.statusWarning} />
-      <Text style={{ flex: 1, color: theme.colors.statusWarning, fontSize: fs.sm }}>{message}</Text>
+      <Icon name="TriangleAlert" size={16} color={colors.fg} />
+      <Text style={{ flex: 1, color: colors.fg, fontSize: fs.sm, fontWeight: "400" }}>
+        {message}
+      </Text>
       {actionLabel && onAction ? (
         <ActionButton theme={theme} label={actionLabel} size="sm" onPress={onAction} />
       ) : null}
@@ -511,16 +1067,32 @@ export function EmptyState({
         gap: 10,
       }}
     >
-      <Icon name={icon} size={28} color={theme.colors.foregroundMuted} />
-      <Text style={{ color: theme.colors.foreground, fontSize: fs.lg, fontWeight: "600" }}>
+      <View
+        style={{
+          width: 44,
+          height: 44,
+          borderRadius: 12,
+          backgroundColor: theme.colors.surface1,
+          borderWidth: 1,
+          borderColor: hairline(theme),
+          alignItems: "center",
+          justifyContent: "center",
+          marginBottom: 2,
+        }}
+      >
+        <Icon name={icon} size={20} color={theme.colors.foregroundMuted} />
+      </View>
+      <Text style={{ color: theme.colors.foreground, fontSize: fs.lg, fontWeight: "500" }}>
         {title}
       </Text>
       <Text
         style={{
           color: theme.colors.foregroundMuted,
           fontSize: fs.sm,
+          fontWeight: "400",
           textAlign: "center",
-          maxWidth: 360,
+          maxWidth: 340,
+          lineHeight: fs.sm * 1.5,
         }}
       >
         {description}
@@ -538,27 +1110,24 @@ export function EmptyState({
   );
 }
 
-export function SkeletonList({ theme, rows = 8 }: { theme: Theme; rows?: number }) {
+export function SkeletonList({ theme, rows = 7 }: { theme: Theme; rows?: number }) {
   return (
-    <View style={{ gap: 8, paddingVertical: 8 }}>
+    <View style={{ gap: 6, paddingVertical: 4 }}>
       {Array.from({ length: rows }, (_, idx) => (
         <View
           key={idx}
           style={{
-            height: 54,
-            borderRadius: 8,
+            borderRadius: RADIUS.sm,
             backgroundColor: theme.colors.surface1,
-            borderWidth: 1,
-            borderColor: theme.colors.border,
             paddingHorizontal: 12,
-            justifyContent: "center",
-            gap: 8,
+            paddingVertical: 11,
+            gap: 7,
           }}
         >
           <View
             style={{
               height: 12,
-              width: idx % 2 === 0 ? "58%" : "44%",
+              width: idx % 2 === 0 ? "68%" : "52%",
               borderRadius: 4,
               backgroundColor: theme.colors.surface2,
             }}
@@ -566,7 +1135,7 @@ export function SkeletonList({ theme, rows = 8 }: { theme: Theme; rows?: number 
           <View
             style={{
               height: 9,
-              width: idx % 3 === 0 ? "32%" : "24%",
+              width: idx % 3 === 0 ? "42%" : "30%",
               borderRadius: 4,
               backgroundColor: theme.colors.surface2,
             }}
@@ -591,6 +1160,7 @@ export interface PickerOption {
   dotColor?: string;
   icon?: string;
   badge?: string;
+  badgeTone?: "accent" | "good" | "muted";
 }
 
 const MAX_PICKER_ROWS = 80;
@@ -608,6 +1178,7 @@ export function SearchablePickerModal({
   emptyText = "没有匹配的项目",
   itemIcon,
   modalIcon,
+  renderLeading,
   onConfirm,
 }: {
   theme: Theme;
@@ -622,6 +1193,7 @@ export function SearchablePickerModal({
   emptyText?: string;
   itemIcon?: string;
   modalIcon?: string;
+  renderLeading?: (item: PickerOption, selected: boolean) => ReactNode;
   onConfirm: (values: string[]) => void;
 }) {
   const fs = fontSizes(theme);
@@ -678,17 +1250,16 @@ export function SearchablePickerModal({
         style={{ backgroundColor: theme.colors.surface1 }}
         contentContainerStyle={{ padding: 12, gap: 10 }}
       >
-        {/* Inset rounded search box */}
         <View
           style={{
             flexDirection: "row",
             alignItems: "center",
             gap: 8,
-            minHeight: 36,
+            minHeight: 32,
             paddingHorizontal: 10,
-            borderRadius: 8,
+            borderRadius: RADIUS.sm,
             borderWidth: 1,
-            borderColor: theme.colors.border,
+            borderColor: hairline(theme),
             backgroundColor: theme.colors.surface2,
           }}
         >
@@ -704,7 +1275,7 @@ export function SearchablePickerModal({
               flex: 1,
               color: theme.colors.foreground,
               fontSize: fs.base,
-              paddingVertical: 6,
+              paddingVertical: 4,
             }}
           />
           {query ? (
@@ -719,11 +1290,10 @@ export function SearchablePickerModal({
           ) : null}
         </View>
 
-        {/* Rounded divider-less rows */}
         {visible.length === 0 ? (
           <View style={{ paddingVertical: 28, alignItems: "center", gap: 6 }}>
             <Icon name="Inbox" size={20} color={theme.colors.foregroundMuted} />
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm, fontWeight: "400" }}>
               {emptyText}
             </Text>
           </View>
@@ -736,24 +1306,34 @@ export function SearchablePickerModal({
                   ? `#${item.dotColor.replace(/^#/, "")}`
                   : null;
               const rowIcon = item.icon ?? itemIcon;
+              const badgeColors = item.badge
+                ? softToneColors(theme, item.badgeTone ?? "muted")
+                : null;
               return (
                 <Pressable
                   key={item.value || "__all__"}
                   accessibilityRole="button"
                   accessibilityState={{ selected: isSelected }}
                   onPress={() => toggle(item.value)}
-                  style={({ pressed }) => ({
+                  style={(state) => ({
                     flexDirection: "row",
                     alignItems: "center",
                     gap: 10,
                     paddingHorizontal: 10,
-                    paddingVertical: 9,
-                    borderRadius: 8,
-                    backgroundColor:
-                      pressed || isSelected ? theme.colors.surface2 : "transparent",
+                    paddingVertical: 8,
+                    borderRadius: RADIUS.sm,
+                    backgroundColor: isSelected
+                      ? selectedFill(theme)
+                      : state.pressed
+                        ? pressedFill(theme)
+                        : isHovered(state)
+                          ? hoverFill(theme)
+                          : "transparent",
                   })}
                 >
-                  {dotHex ? (
+                  {renderLeading ? (
+                    renderLeading(item, isSelected)
+                  ) : dotHex ? (
                     <View
                       style={{
                         width: 10,
@@ -770,13 +1350,13 @@ export function SearchablePickerModal({
                     />
                   ) : null}
 
-                  <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                  <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
                     <Text
                       numberOfLines={1}
                       style={{
                         color: theme.colors.foreground,
                         fontSize: fs.base,
-                        fontWeight: isSelected ? "600" : "500",
+                        fontWeight: isSelected ? "500" : "400",
                       }}
                     >
                       {item.label}
@@ -788,6 +1368,7 @@ export function SearchablePickerModal({
                         style={{
                           color: theme.colors.foregroundMuted,
                           fontSize: fs.sm,
+                          fontWeight: "400",
                         }}
                       >
                         {item.hint}
@@ -795,22 +1376,20 @@ export function SearchablePickerModal({
                     ) : null}
                   </View>
 
-                  {item.badge ? (
+                  {item.badge && badgeColors ? (
                     <View
                       style={{
-                        paddingHorizontal: 6,
+                        paddingHorizontal: 7,
                         paddingVertical: 2,
-                        borderRadius: 6,
-                        backgroundColor: theme.colors.surface0,
-                        borderWidth: 1,
-                        borderColor: theme.colors.border,
+                        borderRadius: RADIUS.pill,
+                        backgroundColor: badgeColors.bg,
                       }}
                     >
                       <Text
                         style={{
-                          color: theme.colors.foregroundMuted,
+                          color: badgeColors.fg,
                           fontSize: fs.sm - 1,
-                          fontWeight: "500",
+                          fontWeight: "400",
                         }}
                       >
                         {item.badge}
@@ -829,6 +1408,7 @@ export function SearchablePickerModal({
                 style={{
                   color: theme.colors.foregroundMuted,
                   fontSize: fs.sm,
+                  fontWeight: "400",
                   textAlign: "center",
                   paddingTop: 6,
                 }}
@@ -847,16 +1427,17 @@ export function SearchablePickerModal({
               justifyContent: "space-between",
               paddingTop: 10,
               borderTopWidth: 1,
-              borderTopColor: theme.colors.border,
+              borderTopColor: hairline(theme),
             }}
           >
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm, fontWeight: "400" }}>
               已选 {draft.length} 项
             </Text>
             <View style={{ flexDirection: "row", gap: 8 }}>
               <ActionButton
                 theme={theme}
                 label="取消"
+                variant="ghost"
                 onPress={() => onOpenChange(false)}
               />
               <ActionButton

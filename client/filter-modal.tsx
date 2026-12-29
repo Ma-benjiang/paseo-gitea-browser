@@ -3,16 +3,17 @@ import { Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { blank, formatQuery, parseQuery } from "../shared/query";
 import { repoFactsRpc, type Filters, type Kind } from "../shared/protocol";
+import { blank, formatQuery, parseQuery } from "../shared/query";
 import { giteaKeys, unwrapResult } from "./api";
+import { hairline, hoverFill, isHovered, pressedFill, RADIUS, softToneColors } from "./design";
 import { ActionButton, fontSizes } from "./ui-parts";
 
 const STATES: [Filters["state"], string][] = [
   ["open", "Open"],
   ["closed", "Closed"],
   ["merged", "Merged"],
-  ["all", "任何"],
+  ["all", "全部"],
 ];
 
 export function FilterModal({
@@ -38,6 +39,7 @@ export function FilterModal({
   const fetchRepoFacts = useRpc(repoFactsRpc);
   const [labelInput, setLabelInput] = useState("");
   const filters = parseQuery(query, kind);
+  const accentColors = softToneColors(theme, "accent");
 
   const factsQuery = useQuery({
     queryKey: giteaKeys.repoFacts(host.id, repo ?? ""),
@@ -56,21 +58,25 @@ export function FilterModal({
       accessibilityRole="button"
       accessibilityState={{ selected: active }}
       onPress={onPress}
-      style={({ pressed }) => ({
-        paddingHorizontal: 10,
-        paddingVertical: 6,
-        borderRadius: 999,
-        borderWidth: 1,
-        borderColor: active ? theme.colors.accent : theme.colors.border,
-        backgroundColor: active ? theme.colors.accent : theme.colors.surface2,
-        opacity: pressed ? 0.78 : 1,
+      style={(state) => ({
+        paddingHorizontal: 11,
+        paddingVertical: 5.5,
+        borderRadius: RADIUS.pill,
+        borderWidth: 0,
+        backgroundColor: active
+          ? accentColors.bg
+          : state.pressed
+            ? pressedFill(theme)
+            : isHovered(state)
+              ? hoverFill(theme)
+              : theme.colors.surface2,
       })}
     >
       <Text
         style={{
-          color: active ? theme.colors.accentForeground : theme.colors.foreground,
+          color: active ? accentColors.fg : theme.colors.foreground,
           fontSize: fs.sm,
-          fontWeight: active ? "600" : "400",
+          fontWeight: active ? "500" : "400",
         }}
       >
         {label}
@@ -102,21 +108,21 @@ export function FilterModal({
     <Modal title="筛选条件" open={open} onOpenChange={onOpenChange}>
       <Modal.Content style={{ backgroundColor: theme.colors.surface1 }}>
         <View style={{ gap: 8 }}>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm, fontWeight: "600" }}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm, fontWeight: "500" }}>
             状态
           </Text>
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-            {STATES.filter(([state]) => kind === "pulls" || state !== "merged").map(([state, text]) =>
-              chip(text, filters.state === state, () => patch({ state })),
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            {STATES.filter(([state]) => kind === "pulls" || state !== "merged").map(
+              ([state, text]) => chip(text, filters.state === state, () => patch({ state })),
             )}
           </View>
         </View>
 
         <View style={{ gap: 8 }}>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm, fontWeight: "600" }}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm, fontWeight: "500" }}>
             快速筛选
           </Text>
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
             {chip("所有人", isWho({}), () => patch(nobody))}
             {chip("我创建的", isWho({ author: "@me" }), () =>
               patch({ ...nobody, author: "@me" }),
@@ -142,11 +148,11 @@ export function FilterModal({
 
         {kind === "pulls" ? (
           <View style={{ gap: 8 }}>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm, fontWeight: "600" }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm, fontWeight: "500" }}>
               Draft
             </Text>
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-              {chip("任何", filters.draft === null, () => patch({ draft: null }))}
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+              {chip("全部", filters.draft === null, () => patch({ draft: null }))}
               {chip("只看 Draft", filters.draft === true, () => patch({ draft: true }))}
               {chip("不含 Draft", filters.draft === false, () => patch({ draft: false }))}
             </View>
@@ -155,7 +161,7 @@ export function FilterModal({
 
         <View style={{ flexDirection: "row", gap: 10 }}>
           <View style={{ flex: 1, gap: 6 }}>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm, fontWeight: "600" }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm, fontWeight: "500" }}>
               Author
             </Text>
             <TextInput
@@ -168,9 +174,9 @@ export function FilterModal({
               style={{
                 backgroundColor: theme.colors.surface2,
                 color: theme.colors.foreground,
-                borderColor: theme.colors.border,
+                borderColor: hairline(theme),
                 borderWidth: 1,
-                borderRadius: 7,
+                borderRadius: RADIUS.sm,
                 paddingHorizontal: 10,
                 paddingVertical: 8,
                 fontSize: fs.base,
@@ -178,7 +184,7 @@ export function FilterModal({
             />
           </View>
           <View style={{ flex: 1, gap: 6 }}>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm, fontWeight: "600" }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm, fontWeight: "500" }}>
               Assignee
             </Text>
             <TextInput
@@ -191,9 +197,9 @@ export function FilterModal({
               style={{
                 backgroundColor: theme.colors.surface2,
                 color: theme.colors.foreground,
-                borderColor: theme.colors.border,
+                borderColor: hairline(theme),
                 borderWidth: 1,
-                borderRadius: 7,
+                borderRadius: RADIUS.sm,
                 paddingHorizontal: 10,
                 paddingVertical: 8,
                 fontSize: fs.base,
@@ -203,11 +209,11 @@ export function FilterModal({
         </View>
 
         <View style={{ gap: 8 }}>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm, fontWeight: "600" }}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm, fontWeight: "500" }}>
             Labels
           </Text>
           {repoLabels.length > 0 ? (
-            <ScrollView horizontal style={{ flexGrow: 0 }} contentContainerStyle={{ gap: 8 }}>
+            <ScrollView horizontal style={{ flexGrow: 0 }} contentContainerStyle={{ gap: 6 }}>
               {repoLabels.map((name) => {
                 const active = filters.labels.includes(name);
                 return chip(name, active, () =>
@@ -233,9 +239,9 @@ export function FilterModal({
                   flex: 1,
                   backgroundColor: theme.colors.surface2,
                   color: theme.colors.foreground,
-                  borderColor: theme.colors.border,
+                  borderColor: hairline(theme),
                   borderWidth: 1,
-                  borderRadius: 7,
+                  borderRadius: RADIUS.sm,
                   paddingHorizontal: 10,
                   paddingVertical: 8,
                   fontSize: fs.base,
@@ -245,7 +251,7 @@ export function FilterModal({
             </View>
           )}
           {filters.labels.length > 0 && repoLabels.length === 0 ? (
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
               {filters.labels.map((name) =>
                 chip(`${name} ×`, true, () =>
                   patch({ labels: filters.labels.filter((other) => other !== name) }),
@@ -260,9 +266,9 @@ export function FilterModal({
             flexDirection: "row",
             justifyContent: "space-between",
             alignItems: "center",
-            paddingTop: 8,
+            paddingTop: 10,
             borderTopWidth: 1,
-            borderTopColor: theme.colors.border,
+            borderTopColor: hairline(theme),
           }}
         >
           <ActionButton

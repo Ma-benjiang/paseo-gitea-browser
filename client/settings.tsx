@@ -97,7 +97,7 @@ export function GiteaSettingsScreen({ theme, host, layout }: PluginSurfaceProps)
                   active.source === "tea" ? "tea CLI" : "环境变量"
                 }）`}
               >
-                <Text style={{ color: theme.colors.statusSuccess, fontSize: fs.sm, fontWeight: "600" }}>
+                <Text style={{ color: theme.colors.statusSuccess, fontSize: fs.sm, fontWeight: "500" }}>
                   已识别
                 </Text>
               </SettingsRow>
@@ -120,7 +120,7 @@ export function GiteaSettingsScreen({ theme, host, layout }: PluginSurfaceProps)
               label="未检测到登录"
               hint={`请在本机（${host.label}）运行 tea login add，或设置 GITEA_URL 与 GITEA_TOKEN 环境变量。`}
             >
-              <Text style={{ color: theme.colors.statusWarning, fontSize: fs.sm, fontWeight: "600" }}>
+              <Text style={{ color: theme.colors.statusWarning, fontSize: fs.sm, fontWeight: "500" }}>
                 未配置
               </Text>
             </SettingsRow>

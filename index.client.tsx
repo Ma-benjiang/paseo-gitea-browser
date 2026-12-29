@@ -31,13 +31,18 @@ function GiteaScreen(props: PluginScreenProps) {
 
 function GiteaWorkspacePanel(props: PluginWorkspacePanelProps) {
   const directory = useWorkspace(props.workspaceId, (workspace) => workspace.directory);
+  const branch = useWorkspace(props.workspaceId, (workspace) => workspace.branch);
+  const wsName = useWorkspace(props.workspaceId, (workspace) => workspace.title || workspace.name);
   return (
     <GiteaApp
       theme={props.theme}
       host={props.host}
       layout={props.layout}
       navigation={props.navigation}
+      workspaceId={props.workspaceId}
       workspaceCwd={directory}
+      workspaceBranch={branch}
+      workspaceName={wsName}
     />
   );
 }

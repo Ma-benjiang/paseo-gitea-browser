@@ -11,7 +11,7 @@ import {
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { isPull, keyOf } from "../shared/helpers";
+import { isPull, keyOf, toneOf } from "../shared/helpers";
 import {
   commentRpc,
   repoFactsRpc,
@@ -19,27 +19,30 @@ import {
   setLabelsRpc,
   setReviewersRpc,
   taskRpc,
+  type Check,
+  type CheckState,
   type PullFacts,
   type Remark,
   type Task,
   type TaskDetail,
 } from "../shared/protocol";
-import { errorText, giteaKeys, unwrapResult } from "./api";
 import { ConfirmStateModal, MergeModal, ReviewModal, StartAgentModal } from "./action-modals";
+import { errorText, giteaKeys, unwrapResult } from "./api";
+import { hairline, hoverFill, isHovered, pressedFill, RADIUS } from "./design";
 import {
   ActionButton,
   CHECK,
-  checkSummary,
   EmptyState,
   ErrorBanner,
   fontSizes,
-  fullTime,
   LabelChip,
+  LiveWorkspacePill,
   mergeSummary,
   relativeTime,
   SearchablePickerModal,
   SkeletonList,
-  StateBadge,
+  stateIconName,
+  stateToneColor,
   toneColor,
   UserAvatar,
   VERDICT,
@@ -48,9 +51,76 @@ import {
 export type DetailTab = "talk" | "checks";
 const drafts = new Map<string, string>();
 
+const CHECK_GROUP_ORDER: CheckState[] = ["failure", "pending", "success", "skipped"];
+const CHECK_GROUP_LABELS: Record<CheckState, string> = {
+  failure: "失败",
+  pending: "运行中",
+  success: "通过",
+  skipped: "已跳过",
+};
+
 function originOf(url: string): string {
   const match = /^(https?:\/\/[^/]+)/i.exec(url);
   return match ? match[1] : "";
+}
+
+function shortRepoName(repo: string): string {
+  return repo.includes("/") ? repo.split("/")[1] : repo;
+}
+
+function summarizeCheckHeadline(checks: Check[]): {
+  headline: string;
+  detail: string;
+  icon: string;
+  tone: "good" | "bad" | "warn" | "muted";
+} {
+  if (checks.length === 0) {
+    return { headline: "暂无 Checks", detail: "", icon: "CircleMinus", tone: "muted" };
+  }
+  const counts: Record<CheckState, number> = {
+    failure: 0,
+    pending: 0,
+    success: 0,
+    skipped: 0,
+  };
+  for (const check of checks) counts[check.state] += 1;
+
+  const parts: string[] = [];
+  if (counts.failure > 0) parts.push(`${counts.failure} 失败`);
+  if (counts.pending > 0) parts.push(`${counts.pending} 运行中`);
+  if (counts.success > 0) parts.push(`${counts.success} 通过`);
+  if (counts.skipped > 0) parts.push(`${counts.skipped} 跳过`);
+
+  if (counts.failure > 0) {
+    return {
+      headline: `${counts.failure} 项 Checks 失败`,
+      detail: parts.join(" · "),
+      icon: "CircleX",
+      tone: "bad",
+    };
+  }
+  if (counts.pending > 0) {
+    return {
+      headline: `${counts.pending} 项 Checks 运行中`,
+      detail: parts.join(" · "),
+      icon: "Clock",
+      tone: "warn",
+    };
+  }
+  if (counts.success > 0) {
+    return {
+      headline: `${counts.success} 项 Checks 全部通过`,
+      detail: counts.skipped > 0 ? parts.join(" · ") : "",
+      icon: "CircleCheck",
+      tone: "good",
+    };
+  }
+  return {
+    headline: `${counts.skipped} 项 Checks 已跳过`,
+    detail: "",
+    icon: "CircleMinus",
+    tone: "muted",
+  };
 }
 
 export function DetailView({
@@ -60,11 +130,23 @@ export function DetailView({
   navigation,
   initialTask,
   initialTab = "talk",
+  embedded = false,
+  expanded = false,
+  onToggleExpand,
+  linkedWorkspaceId = null,
+  findLinkedWorkspace,
+  currentWorkspaceId = null,
   onBack,
   onChanged,
 }: PluginSurfaceProps & {
   initialTask: Task;
   initialTab?: DetailTab;
+  embedded?: boolean;
+  expanded?: boolean;
+  onToggleExpand?: () => void;
+  linkedWorkspaceId?: string | null;
+  findLinkedWorkspace?: (task: Task, headBranch?: string) => string | null;
+  currentWorkspaceId?: string | null;
   onBack: () => void;
   onChanged: () => void;
 }) {
@@ -79,7 +161,11 @@ export function DetailView({
   const saveAssignees = useRpc(setAssigneesRpc);
   const saveReviewers = useRpc(setReviewersRpc);
 
-  const [tab, setTab] = useState<DetailTab>(initialTab);
+  const [checksToggled, setChecksToggled] = useState<boolean | null>(
+    initialTab === "checks" ? true : null,
+  );
+  const [activityOpen, setActivityOpen] = useState(true);
+  const [collapsedCards, setCollapsedCards] = useState<Set<string>>(() => new Set());
   const [commentText, setCommentText] = useState(() => drafts.get(keyOf(initialTask)) ?? "");
   const [moreOpen, setMoreOpen] = useState(false);
   const [reviewOpen, setReviewOpen] = useState(false);
@@ -95,9 +181,7 @@ export function DetailView({
   const detailQuery = useQuery({
     queryKey: giteaKeys.task(host.id, kind, initialTask.repo, initialTask.number),
     queryFn: async () =>
-      unwrapResult(
-        await fetchTask({ kind, repo: initialTask.repo, number: initialTask.number }),
-      ),
+      unwrapResult(await fetchTask({ kind, repo: initialTask.repo, number: initialTask.number })),
   });
 
   const repoFactsQuery = useQuery({
@@ -110,6 +194,10 @@ export function DetailView({
   const detail: TaskDetail | undefined = detailQuery.data;
   const task: Task = detail?.task ?? initialTask;
   const facts: PullFacts | null = detail?.pull ?? null;
+  const mergeState = facts && task.state === "open" ? mergeSummary(task, facts) : null;
+  const resolvedLinkedWsId =
+    linkedWorkspaceId ??
+    (facts && findLinkedWorkspace ? findLinkedWorkspace(task, facts.head) : null);
 
   const refreshAll = async () => {
     onChanged();
@@ -131,7 +219,7 @@ export function DetailView({
     onSuccess: async () => {
       drafts.delete(itemKey);
       setCommentText("");
-      toast.show("已提交 Comment", { variant: "success" });
+      toast.show("已发表评论", { variant: "success" });
       await refreshAll();
     },
     onError: (err) => toast.error(errorText(err)),
@@ -191,361 +279,447 @@ export function DetailView({
     onError: (err) => toast.error(errorText(err)),
   });
 
-  const checksSummary = facts ? checkSummary(facts.checks) : null;
-  const tabItems: { id: DetailTab; label: string; icon: string; count?: string }[] = pull
-    ? [
-        { id: "talk", label: "Conversation", icon: "MessageSquare" },
-        {
-          id: "checks",
-          label: "Checks",
-          icon: "ListChecks",
-          count: facts ? String(facts.checks.length) : undefined,
-        },
-      ]
-    : [{ id: "talk", label: "Conversation", icon: "MessageSquare" }];
+  const toggleCard = (key: string) => {
+    setCollapsedCards((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
 
-  const renderRemark = (remark: Pick<Remark, "key" | "author" | "at" | "body" | "verdict" | "place">, emptyLabel = "") => {
+  const renderActivityCard = (
+    remark: Pick<Remark, "key" | "author" | "at" | "body" | "verdict" | "place">,
+  ) => {
     const verdict = remark.verdict ? VERDICT[remark.verdict] : null;
+    const hasBody = Boolean(remark.body && remark.body.trim());
+    const collapsed = hasBody && collapsedCards.has(remark.key);
+
     return (
       <View
         key={remark.key}
         style={{
-          borderRadius: 10,
+          borderRadius: RADIUS.lg,
           borderWidth: 1,
-          borderColor: theme.colors.border,
+          borderColor: hairline(theme),
           backgroundColor: theme.colors.surface1,
           overflow: "hidden",
         }}
       >
-        <View
-          style={{
+        {remark.place ? (
+          <View
+            style={{
+              paddingHorizontal: 12,
+              paddingVertical: 6,
+              borderBottomWidth: 1,
+              borderBottomColor: hairline(theme),
+              backgroundColor: theme.colors.surface0,
+            }}
+          >
+            <Text
+              numberOfLines={1}
+              style={{
+                color: theme.colors.foregroundMuted,
+                fontSize: fs.code - 1,
+                fontFamily: "monospace",
+              }}
+            >
+              {remark.place}
+            </Text>
+          </View>
+        ) : null}
+
+        <Pressable
+          disabled={!hasBody}
+          accessibilityRole={hasBody ? "button" : "text"}
+          onPress={() => toggleCard(remark.key)}
+          style={(state) => ({
+            minHeight: 36,
             flexDirection: "row",
             flexWrap: "wrap",
             alignItems: "center",
-            gap: 8,
+            gap: 7,
             paddingHorizontal: 12,
-            paddingVertical: 8,
-            borderBottomWidth: 1,
-            borderBottomColor: theme.colors.border,
-            backgroundColor: theme.colors.surface2,
-          }}
+            paddingVertical: 7,
+            backgroundColor: hasBody
+              ? state.pressed
+                ? pressedFill(theme)
+                : isHovered(state)
+                  ? hoverFill(theme)
+                  : "transparent"
+              : "transparent",
+          })}
         >
           <UserAvatar theme={theme} hostId={host.id} user={remark.author} size={20} />
-          <Text style={{ color: theme.colors.foreground, fontSize: fs.sm, fontWeight: "600" }}>
+          <Text
+            numberOfLines={1}
+            style={{ color: theme.colors.foreground, fontSize: fs.sm, fontWeight: "400" }}
+          >
             {remark.author.login}
           </Text>
           {verdict ? (
             <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
               <Icon name={verdict.icon} size={12} color={toneColor(theme, verdict.tone)} />
-              <Text style={{ color: toneColor(theme, verdict.tone), fontSize: fs.sm, fontWeight: "600" }}>
+              <Text
+                style={{
+                  color: toneColor(theme, verdict.tone),
+                  fontSize: fs.sm - 0.5,
+                  fontWeight: "400",
+                }}
+              >
                 {verdict.text}
               </Text>
             </View>
           ) : null}
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>
+          <View style={{ flex: 1 }} />
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm - 0.5 }}>
             {relativeTime(remark.at)}
           </Text>
-          {remark.place ? (
-            <View
-              style={{
-                paddingHorizontal: 6,
-                paddingVertical: 1,
-                borderRadius: 4,
-                backgroundColor: theme.colors.surface0,
-                borderWidth: 1,
-                borderColor: theme.colors.border,
-              }}
-            >
-              <Text
-                numberOfLines={1}
-                style={{ color: theme.colors.foregroundMuted, fontSize: fs.code - 1, fontFamily: "monospace" }}
-              >
-                {remark.place}
-              </Text>
-            </View>
+          {collapsed ? (
+            <Icon name="ChevronRight" size={13} color={theme.colors.foregroundMuted} />
           ) : null}
-        </View>
-        <View style={{ padding: 12 }}>
-          {remark.body ? (
+        </Pressable>
+
+        {hasBody && !collapsed ? (
+          <View style={{ paddingHorizontal: 14, paddingTop: 2, paddingBottom: 12 }}>
             <Markdown>{remark.body}</Markdown>
-          ) : emptyLabel ? (
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>{emptyLabel}</Text>
-          ) : null}
-        </View>
+          </View>
+        ) : null}
       </View>
     );
   };
 
-  const renderMetaPill = (
+  const renderProperty = (
     title: string,
+    hasValue: boolean,
     content: React.ReactNode,
     onPress?: () => void,
-    showEditIcon = Boolean(onPress),
   ) => {
     const inner = (
       <>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm, fontWeight: "600" }}>
+        <Text
+          style={{
+            color: theme.colors.foregroundMuted,
+            fontSize: fs.sm - 0.5,
+            fontWeight: "400",
+          }}
+        >
           {title}
         </Text>
-        {content}
-        {showEditIcon ? (
-          <Icon name="Pencil" size={12} color={theme.colors.foregroundMuted} />
-        ) : null}
+        {hasValue ? (
+          content
+        ) : (
+          <Text
+            style={{
+              color: theme.colors.foregroundMuted,
+              fontSize: fs.sm - 0.5,
+              fontWeight: "400",
+              opacity: 0.7,
+            }}
+          >
+            添加
+          </Text>
+        )}
       </>
     );
-    const baseStyle = {
-      flexDirection: "row" as const,
-      flexWrap: "wrap" as const,
-      alignItems: "center" as const,
-      gap: 6,
-      paddingHorizontal: 8,
-      paddingVertical: 4,
-      borderRadius: 7,
-    };
     if (onPress) {
       return (
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={title}
           onPress={onPress}
-          style={({ pressed }) => [
-            baseStyle,
-            { backgroundColor: pressed ? theme.colors.surface2 : "transparent" },
-          ]}
+          style={(state) => ({
+            flexDirection: "row",
+            flexWrap: "wrap",
+            alignItems: "center",
+            gap: 6,
+            paddingHorizontal: 6,
+            paddingVertical: 3,
+            borderRadius: 6,
+            backgroundColor: state.pressed
+              ? pressedFill(theme)
+              : isHovered(state)
+                ? hoverFill(theme)
+                : "transparent",
+          })}
         >
           {inner}
         </Pressable>
       );
     }
-    return <View style={baseStyle}>{inner}</View>;
-  };
-
-  const metaBarNode = detail ? (
-    <View
-      style={{
-        width: "100%",
-        borderRadius: 10,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        backgroundColor: theme.colors.surface1,
-        paddingHorizontal: 12,
-        paddingVertical: 10,
-        flexDirection: "row",
-        flexWrap: "wrap",
-        alignItems: "center",
-        columnGap: 14,
-        rowGap: 8,
-      }}
-    >
-      {facts
-        ? renderMetaPill(
-            "Reviewers",
-            facts.reviewers.length > 0 ? (
-              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-                {facts.reviewers.map((entry) => (
-                  <View
-                    key={`${entry.team ? "t" : "u"}:${entry.user.login}`}
-                    style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
-                  >
-                    <UserAvatar theme={theme} hostId={host.id} user={entry.user} size={18} />
-                    <Text
-                      numberOfLines={1}
-                      style={{ color: theme.colors.foreground, fontSize: fs.sm }}
-                    >
-                      {entry.user.login}
-                    </Text>
-                    <Icon
-                      name={VERDICT[entry.verdict].icon}
-                      size={13}
-                      color={toneColor(theme, VERDICT[entry.verdict].tone)}
-                    />
-                  </View>
-                ))}
-              </View>
-            ) : (
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>无</Text>
-            ),
-            () => setEditKind("reviewers"),
-          )
-        : null}
-
-      {renderMetaPill(
-        "Assignees",
-        task.assignees.length > 0 ? (
-          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-            {task.assignees.map((user) => (
-              <View key={user.login} style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-                <UserAvatar theme={theme} hostId={host.id} user={user} size={18} />
-                <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: fs.sm }}>
-                  {user.login}
-                </Text>
-              </View>
-            ))}
-          </View>
-        ) : (
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>无</Text>
-        ),
-        () => setEditKind("assignees"),
-      )}
-
-      {renderMetaPill(
-        "Labels",
-        task.labels.length > 0 ? (
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-            {task.labels.map((label) => (
-              <LabelChip key={label.name} theme={theme} label={label} />
-            ))}
-          </View>
-        ) : (
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>无</Text>
-        ),
-        () => setEditKind("labels"),
-      )}
-
-      {detail.milestone
-        ? renderMetaPill(
-            "Milestone",
-            <Text style={{ color: theme.colors.foreground, fontSize: fs.sm }}>
-              {detail.milestone}
-            </Text>,
-          )
-        : null}
-
-      {facts && checksSummary && facts.checks.length > 0
-        ? renderMetaPill(
-            "Checks",
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-              <Icon
-                name={checksSummary.icon}
-                size={13}
-                color={toneColor(theme, checksSummary.tone)}
-              />
-              <Text
-                style={{
-                  color: toneColor(theme, checksSummary.tone),
-                  fontSize: fs.sm,
-                  fontWeight: "600",
-                }}
-              >
-                {checksSummary.text}
-              </Text>
-            </View>,
-            () => setTab("checks"),
-            false,
-          )
-        : null}
-    </View>
-  ) : null;
-
-  const mergeBoxNode =
-    facts && task.state === "open"
-      ? (() => {
-          const state = mergeSummary(task, facts);
-          const checks = checkSummary(facts.checks);
-          return (
-            <View
-              style={{
-                borderRadius: 10,
-                borderWidth: 1,
-                borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surface1,
-                padding: 14,
-                gap: 8,
-              }}
-            >
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                <Icon name={checks.icon} size={15} color={toneColor(theme, checks.tone)} />
-                <Text style={{ color: toneColor(theme, checks.tone), fontSize: fs.sm, fontWeight: "600" }}>
-                  Checks：{checks.text}
-                </Text>
-              </View>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                <Icon
-                  name={state.ready ? "CircleCheck" : "TriangleAlert"}
-                  size={15}
-                  color={toneColor(theme, state.tone)}
-                />
-                <Text style={{ flex: 1, color: toneColor(theme, state.tone), fontSize: fs.sm }}>
-                  {state.ready
-                    ? "这个 branch 没有 conflict，可以 merge。"
-                    : task.draft
-                      ? "Draft 不能 merge。"
-                      : "Gitea 返回当前无法 merge，可能有 conflict 或 Checks 仍在运行。"}
-                </Text>
-              </View>
-              <View style={{ flexDirection: "row" }}>
-                <ActionButton
-                  theme={theme}
-                  label="Merge"
-                  icon="GitMerge"
-                  afterIcon="ChevronDown"
-                  variant={state.ready ? "primary" : "outline"}
-                  disabled={!state.ready}
-                  onPress={() => setMergeOpen(true)}
-                />
-              </View>
-            </View>
-          );
-        })()
-      : null;
-
-  return (
-    <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
-      {/* Top Bar */}
+    return (
       <View
         style={{
           flexDirection: "row",
           flexWrap: "wrap",
           alignItems: "center",
-          gap: 8,
-          paddingHorizontal: layout.compact ? 12 : 18,
-          paddingVertical: 10,
-          borderBottomWidth: 1,
-          borderBottomColor: theme.colors.border,
-          backgroundColor: theme.colors.surface1,
+          gap: 6,
+          paddingHorizontal: 6,
+          paddingVertical: 3,
         }}
       >
-        <ActionButton
-          theme={theme}
-          icon="ArrowLeft"
-          label={layout.compact ? undefined : pull ? "Pull requests" : "Issues"}
-          variant="ghost"
-          size="sm"
-          accessibilityLabel="返回列表"
-          onPress={onBack}
-        />
-        <Text
-          numberOfLines={1}
-          style={{ flex: 1, color: theme.colors.foregroundMuted, fontSize: fs.sm }}
-        >
-          {itemKey}
-        </Text>
-        <ActionButton
-          theme={theme}
-          icon="RefreshCw"
-          variant="ghost"
-          size="sm"
-          accessibilityLabel="刷新"
-          loading={detailQuery.isFetching}
-          onPress={() => void refreshAll()}
-        />
-        {facts && task.state === "open" ? (
+        {inner}
+      </View>
+    );
+  };
+
+  const propertiesStrip = detail ? (
+    <View
+      style={{
+        borderTopWidth: 1,
+        borderBottomWidth: 1,
+        borderColor: hairline(theme),
+        paddingVertical: 8,
+        flexDirection: "row",
+        flexWrap: "wrap",
+        alignItems: "center",
+        columnGap: 14,
+        rowGap: 6,
+      }}
+    >
+      {facts
+        ? renderProperty(
+            "Reviewers",
+            facts.reviewers.length > 0,
+            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+              {facts.reviewers.map((entry) => (
+                <View
+                  key={`${entry.team ? "t" : "u"}:${entry.user.login}`}
+                  style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
+                >
+                  <UserAvatar theme={theme} hostId={host.id} user={entry.user} size={16} />
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      color: theme.colors.foreground,
+                      fontSize: fs.sm - 0.5,
+                      fontWeight: "400",
+                    }}
+                  >
+                    {entry.user.login}
+                  </Text>
+                  <Icon
+                    name={VERDICT[entry.verdict].icon}
+                    size={11}
+                    color={toneColor(theme, VERDICT[entry.verdict].tone)}
+                  />
+                </View>
+              ))}
+            </View>,
+            () => setEditKind("reviewers"),
+          )
+        : null}
+
+      {renderProperty(
+        "Assignees",
+        task.assignees.length > 0,
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+          {task.assignees.map((user) => (
+            <View key={user.login} style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+              <UserAvatar theme={theme} hostId={host.id} user={user} size={16} />
+              <Text
+                numberOfLines={1}
+                style={{
+                  color: theme.colors.foreground,
+                  fontSize: fs.sm - 0.5,
+                  fontWeight: "400",
+                }}
+              >
+                {user.login}
+              </Text>
+            </View>
+          ))}
+        </View>,
+        () => setEditKind("assignees"),
+      )}
+
+      {renderProperty(
+        "Labels",
+        task.labels.length > 0,
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5 }}>
+          {task.labels.map((label) => (
+            <LabelChip key={label.name} theme={theme} label={label} />
+          ))}
+        </View>,
+        () => setEditKind("labels"),
+      )}
+
+      {detail.milestone
+        ? renderProperty(
+            "Milestone",
+            true,
+            <Text
+              style={{ color: theme.colors.foreground, fontSize: fs.sm - 0.5, fontWeight: "400" }}
+            >
+              {detail.milestone}
+            </Text>,
+          )
+        : null}
+    </View>
+  ) : null;
+
+  const tone = toneOf(task);
+  const stateColor = stateToneColor(theme, tone);
+  const stateLabel =
+    tone === "merged"
+      ? "已合并"
+      : tone === "closed"
+        ? "已关闭"
+        : tone === "draft"
+          ? "Draft"
+          : "Open";
+
+  const hasProblemOrPendingCheck = Boolean(
+    facts?.checks.some((c) => c.state === "failure" || c.state === "pending"),
+  );
+  const checksOpen =
+    checksToggled !== null ? checksToggled : initialTab === "checks" || hasProblemOrPendingCheck;
+
+  const checkGroups = facts
+    ? CHECK_GROUP_ORDER.map((status) => ({
+        status,
+        items: facts.checks.filter((c) => c.state === status),
+      })).filter((g) => g.items.length > 0)
+    : [];
+
+  const approvals = (detail?.thread ?? []).filter((r) => r.verdict === "approved").length;
+  const changesRequested = (detail?.thread ?? []).filter((r) => r.verdict === "changes").length;
+  const commentCount = (detail?.thread ?? []).filter(
+    (r) => !r.verdict || r.verdict === "commented",
+  ).length;
+
+  const hasCommentDraft = commentText.trim().length > 0;
+
+  return (
+    <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+      {/* Slim 44px Top Bar */}
+      <View
+        style={{
+          height: 44,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          paddingHorizontal: layout.compact ? 10 : 16,
+          borderBottomWidth: 1,
+          borderBottomColor: hairline(theme),
+          backgroundColor: theme.colors.surface0,
+        }}
+      >
+        {!embedded ? (
           <ActionButton
             theme={theme}
-            icon="MessageSquare"
-            label="Review"
+            icon="ArrowLeft"
+            variant="ghost"
             size="sm"
-            onPress={() => setReviewOpen(true)}
+            accessibilityLabel="返回列表"
+            onPress={onBack}
           />
         ) : null}
+        {onToggleExpand ? (
+          <ActionButton
+            theme={theme}
+            icon={expanded ? "Minimize2" : "Maximize2"}
+            variant="ghost"
+            size="sm"
+            accessibilityLabel={expanded ? "恢复分栏视图" : "展开详情"}
+            onPress={onToggleExpand}
+          />
+        ) : null}
+
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`复制 ${itemKey}`}
+          onPress={async () => {
+            try {
+              await copyText(itemKey);
+              toast.show(`已复制 ${itemKey}`, { variant: "success" });
+            } catch {
+              toast.error("无法复制");
+            }
+          }}
+          style={(state) => ({
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 4,
+            paddingHorizontal: 7,
+            paddingVertical: 4,
+            borderRadius: RADIUS.pill,
+            backgroundColor: state.pressed
+              ? pressedFill(theme)
+              : isHovered(state)
+                ? hoverFill(theme)
+                : "transparent",
+            flexShrink: 1,
+          })}
+        >
+          <Text
+            numberOfLines={1}
+            style={{
+              color: theme.colors.foregroundMuted,
+              fontSize: fs.sm,
+              fontFamily: "monospace",
+              fontWeight: "400",
+            }}
+          >
+            {shortRepoName(task.repo)} / #{task.number}
+          </Text>
+        </Pressable>
+
         <ActionButton
           theme={theme}
-          label="开始"
-          afterIcon="ArrowRight"
+          icon="ExternalLink"
+          variant="ghost"
+          size="sm"
+          accessibilityLabel="在浏览器打开"
+          onPress={() => void openExternalUrl(task.url)}
+        />
+
+        <View style={{ flex: 1, minWidth: 6 }} />
+
+        {resolvedLinkedWsId ? (
+          <LiveWorkspacePill
+            theme={theme}
+            hostId={host.id}
+            workspaceId={resolvedLinkedWsId}
+            navigation={navigation}
+          />
+        ) : null}
+
+        {facts && task.state === "open" ? (
+          <>
+            <ActionButton
+              theme={theme}
+              icon={layout.compact ? "MessageSquare" : undefined}
+              label={layout.compact ? undefined : "Review"}
+              variant="outline"
+              size="sm"
+              accessibilityLabel="提交 Review"
+              onPress={() => setReviewOpen(true)}
+            />
+            {!task.draft ? (
+              <ActionButton
+                theme={theme}
+                icon="GitMerge"
+                label={layout.compact ? undefined : "Merge"}
+                variant={mergeState?.ready ? "tinted" : "outline"}
+                size="sm"
+                accessibilityLabel="Merge PR"
+                onPress={() => setMergeOpen(true)}
+              />
+            ) : null}
+          </>
+        ) : null}
+
+        <ActionButton
+          theme={theme}
+          icon="Sparkles"
+          label={layout.compact ? undefined : "交给 Agent"}
           variant="primary"
           size="sm"
+          accessibilityLabel="交给 Agent 处理"
           onPress={() => setStartOpen(true)}
         />
+
         <ActionButton
           theme={theme}
           icon="Ellipsis"
@@ -556,309 +730,550 @@ export function DetailView({
         />
       </View>
 
+      {/* Centered 720px Paseo Reading Column */}
       <ScrollView
         style={{ flex: 1 }}
         contentContainerStyle={{
-          padding: layout.compact ? 12 : 20,
-          gap: 14,
+          paddingHorizontal: layout.compact ? 14 : 24,
+          paddingVertical: layout.compact ? 16 : 22,
+          alignItems: "center",
         }}
         keyboardShouldPersistTaps="handled"
       >
-        {/* Title & Meta Header */}
-        <View style={{ gap: 8 }}>
-          <Text style={{ color: theme.colors.foreground, fontSize: fs.xl, fontWeight: "700" }}>
-            {task.title}{" "}
-            <Text style={{ color: theme.colors.foregroundMuted, fontWeight: "400" }}>
-              #{task.number}
+        <View style={{ width: "100%", maxWidth: 720, gap: 16 }}>
+          {/* Quiet Paseo PullRequestPane Hero */}
+          <View style={{ gap: 10 }}>
+            <Text
+              style={{
+                color: theme.colors.foreground,
+                fontSize: fs.lg + 2,
+                fontWeight: "500",
+                lineHeight: (fs.lg + 2) * 1.38,
+              }}
+            >
+              {task.title}{" "}
+              <Text style={{ color: theme.colors.foregroundMuted, fontWeight: "400" }}>
+                #{task.number}
+              </Text>
             </Text>
-          </Text>
-          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-            <StateBadge theme={theme} task={task} />
-            <UserAvatar theme={theme} hostId={host.id} user={task.author} size={18} />
-            <Text style={{ color: theme.colors.foreground, fontSize: fs.sm, fontWeight: "500" }}>
-              {task.author.login}
-            </Text>
-            {facts ? (
-              <>
-                <View
-                  style={{
-                    paddingHorizontal: 6,
-                    paddingVertical: 1,
-                    borderRadius: 4,
-                    backgroundColor: theme.colors.surface2,
-                  }}
-                >
-                  <Text style={{ color: theme.colors.foreground, fontSize: fs.code - 1, fontFamily: "monospace" }}>
-                    {facts.base} ← {facts.head}
-                  </Text>
-                </View>
-                {facts.additions > 0 || facts.deletions > 0 ? (
-                  <>
-                    <Text style={{ color: theme.colors.statusSuccess, fontSize: fs.sm, fontWeight: "600" }}>
-                      +{facts.additions}
-                    </Text>
-                    <Text style={{ color: theme.colors.statusDanger, fontSize: fs.sm, fontWeight: "600" }}>
-                      −{facts.deletions}
-                    </Text>
-                  </>
-                ) : null}
-              </>
-            ) : null}
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>
-              更新于 {relativeTime(task.updatedAt)}（{fullTime(task.updatedAt)}）
-            </Text>
-          </View>
-        </View>
 
-        {/* Sub Tabs */}
-        <ScrollView
-          horizontal
-          style={{ flexGrow: 0, borderBottomWidth: 1, borderBottomColor: theme.colors.border }}
-          contentContainerStyle={{ gap: 6, paddingBottom: 8 }}
-        >
-          {tabItems.map((entry) => {
-            const active = tab === entry.id;
-            return (
-              <Pressable
-                key={entry.id}
-                accessibilityRole="tab"
-                accessibilityState={{ selected: active }}
-                onPress={() => setTab(entry.id)}
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 6,
-                  paddingHorizontal: 12,
-                  paddingVertical: 7,
-                  borderRadius: 7,
-                  backgroundColor: active ? theme.colors.surface2 : "transparent",
-                }}
-              >
-                <Icon
-                  name={entry.icon}
-                  size={14}
-                  color={active ? theme.colors.foreground : theme.colors.foregroundMuted}
-                />
+            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                <Icon name={stateIconName(task)} size={14} color={stateColor} />
+                <Text style={{ color: stateColor, fontSize: fs.sm, fontWeight: "400" }}>
+                  {stateLabel}
+                </Text>
+              </View>
+
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+                <UserAvatar theme={theme} hostId={host.id} user={task.author} size={16} />
+                <Text
+                  style={{ color: theme.colors.foreground, fontSize: fs.sm, fontWeight: "400" }}
+                >
+                  {task.author.login}
+                </Text>
+              </View>
+
+              {facts ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`复制分支名 ${facts.head}`}
+                  onPress={async () => {
+                    try {
+                      await copyText(facts.head);
+                      toast.show("已复制分支名", { variant: "success" });
+                    } catch {
+                      toast.error("无法复制");
+                    }
+                  }}
+                  style={(state) => ({
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 4,
+                    paddingHorizontal: 7,
+                    paddingVertical: 2,
+                    borderRadius: RADIUS.pill,
+                    backgroundColor: state.pressed
+                      ? pressedFill(theme)
+                      : isHovered(state)
+                        ? theme.colors.surface2
+                        : theme.colors.surface1,
+                  })}
+                >
+                  <Icon name="GitBranch" size={11} color={theme.colors.foregroundMuted} />
+                  <Text
+                    style={{
+                      color: theme.colors.foregroundMuted,
+                      fontSize: fs.code - 1,
+                      fontFamily: "monospace",
+                    }}
+                  >
+                    {facts.head} → {facts.base}
+                  </Text>
+                </Pressable>
+              ) : null}
+
+              {facts && (facts.additions > 0 || facts.deletions > 0) ? (
+                <Text style={{ fontSize: fs.sm, fontFamily: "monospace", fontWeight: "400" }}>
+                  <Text style={{ color: theme.colors.statusSuccess }}>+{facts.additions}</Text>
+                  <Text style={{ color: theme.colors.foregroundMuted }}> </Text>
+                  <Text style={{ color: theme.colors.statusDanger }}>−{facts.deletions}</Text>
+                </Text>
+              ) : null}
+
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>
+                {relativeTime(task.updatedAt)}
+              </Text>
+            </View>
+
+            {/* Borderless Paseo MergeConflictsNotice style warning */}
+            {mergeState && !mergeState.ready && !task.draft ? (
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingTop: 2 }}>
+                <Icon name="TriangleAlert" size={14} color={theme.colors.statusWarning} />
                 <Text
                   style={{
-                    color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                    flex: 1,
+                    color: theme.colors.statusWarning,
                     fontSize: fs.sm,
-                    fontWeight: active ? "600" : "400",
+                    fontWeight: "400",
                   }}
                 >
-                  {entry.label}
+                  当前暂不可直接合并（可能存在冲突或等待 Checks 完成），仍可点 Merge 开启自动合并
                 </Text>
-                {entry.count ? (
-                  <View
-                    style={{
-                      paddingHorizontal: 6,
-                      paddingVertical: 1,
-                      borderRadius: 999,
-                      backgroundColor:
-                        entry.id === "checks" && checksSummary?.tone === "bad"
-                          ? theme.colors.statusDanger
-                          : theme.colors.surface1,
-                    }}
-                  >
-                    <Text
-                      style={{
-                        color:
-                          entry.id === "checks" && checksSummary?.tone === "bad"
-                            ? theme.colors.surface0
-                            : theme.colors.foregroundMuted,
-                        fontSize: fs.sm - 1,
-                        fontWeight: "600",
-                      }}
-                    >
-                      {entry.count}
-                    </Text>
-                  </View>
-                ) : null}
-              </Pressable>
-            );
-          })}
-        </ScrollView>
+              </View>
+            ) : null}
+          </View>
 
-        {/* Body */}
-        {detailQuery.isLoading && !detail ? (
-          <SkeletonList theme={theme} rows={4} />
-        ) : detailQuery.isError && !detail ? (
-          <ErrorBanner
-            theme={theme}
-            message={errorText(detailQuery.error)}
-            onRetry={() => void detailQuery.refetch()}
-          />
-        ) : tab === "checks" && facts ? (
-          facts.checks.length === 0 ? (
-            <EmptyState
+          {/* Borderless Key-Value Properties Strip */}
+          {propertiesStrip}
+
+          {/* Body Loading / Error */}
+          {detailQuery.isLoading && !detail ? (
+            <SkeletonList theme={theme} rows={4} />
+          ) : detailQuery.isError && !detail ? (
+            <ErrorBanner
               theme={theme}
-              icon="ListChecks"
-              title="没有 Checks"
-              description="这个 commit 没有报告任何状态。"
+              message={errorText(detailQuery.error)}
+              onRetry={() => void detailQuery.refetch()}
             />
-          ) : (
-            <View style={{ gap: 8 }}>
-              {facts.checks.map((check, idx) => {
-                const rawUrl = check.url;
-                const resolvedUrl = /^https?:\/\//i.test(rawUrl)
-                  ? rawUrl
-                  : rawUrl.startsWith("/")
-                    ? `${originOf(task.url)}${rawUrl}`
-                    : "";
-                const look = CHECK[check.state];
+          ) : detail ? (
+            <View style={{ gap: 16 }}>
+              {/* Paseo Collapsible Checks Disclosure Section */}
+              {facts ? (() => {
+                const summary = summarizeCheckHeadline(facts.checks);
                 return (
                   <View
-                    key={`${check.name}:${idx}`}
                     style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 10,
-                      padding: 12,
-                      borderRadius: 8,
+                      borderRadius: RADIUS.lg,
                       borderWidth: 1,
-                      borderColor: theme.colors.border,
+                      borderColor: hairline(theme),
                       backgroundColor: theme.colors.surface1,
+                      overflow: "hidden",
                     }}
                   >
-                    <Icon name={look.icon} size={16} color={toneColor(theme, look.tone)} />
-                    <View style={{ flex: 1, gap: 2 }}>
-                      <Text style={{ color: theme.colors.foreground, fontSize: fs.base, fontWeight: "600" }}>
-                        {check.name}
-                      </Text>
-                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>
-                        {check.description || look.text}
-                      </Text>
-                    </View>
-                    {resolvedUrl ? (
-                      <ActionButton
-                        theme={theme}
-                        label="详细信息"
-                        afterIcon="ExternalLink"
-                        variant="ghost"
-                        size="sm"
-                        onPress={() => void openExternalUrl(resolvedUrl)}
-                      />
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityState={{ expanded: checksOpen }}
+                      disabled={facts.checks.length === 0}
+                      onPress={() => setChecksToggled(!checksOpen)}
+                      style={(state) => ({
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 10,
+                        paddingHorizontal: 14,
+                        paddingVertical: 11,
+                        backgroundColor:
+                          facts.checks.length > 0
+                            ? state.pressed
+                              ? pressedFill(theme)
+                              : isHovered(state)
+                                ? hoverFill(theme)
+                                : "transparent"
+                            : "transparent",
+                      })}
+                    >
+                      <Icon name={summary.icon} size={16} color={toneColor(theme, summary.tone)} />
+                      <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            color: theme.colors.foreground,
+                            fontSize: fs.base,
+                            fontWeight: "500",
+                          }}
+                        >
+                          {summary.headline}
+                        </Text>
+                        {summary.detail ? (
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              color: theme.colors.foregroundMuted,
+                              fontSize: fs.sm,
+                              fontWeight: "400",
+                            }}
+                          >
+                            {summary.detail}
+                          </Text>
+                        ) : null}
+                      </View>
+                      {facts.checks.length > 0 ? (
+                        <Icon
+                          name={checksOpen ? "ChevronDown" : "ChevronRight"}
+                          size={14}
+                          color={theme.colors.foregroundMuted}
+                        />
+                      ) : null}
+                    </Pressable>
+
+                    {checksOpen && checkGroups.length > 0 ? (
+                      <View
+                        style={{
+                          borderTopWidth: 1,
+                          borderTopColor: hairline(theme),
+                          paddingVertical: 4,
+                        }}
+                      >
+                        {checkGroups.map((group) => (
+                          <View key={group.status}>
+                            {checkGroups.length > 1 ? (
+                              <Text
+                                style={{
+                                  color: theme.colors.foregroundMuted,
+                                  fontSize: fs.sm - 0.5,
+                                  fontWeight: "500",
+                                  paddingHorizontal: 14,
+                                  paddingTop: 8,
+                                  paddingBottom: 3,
+                                }}
+                              >
+                                {CHECK_GROUP_LABELS[group.status]}
+                              </Text>
+                            ) : null}
+                            {group.items.map((check, idx) => {
+                              const rawUrl = check.url;
+                              const resolvedUrl = /^https?:\/\//i.test(rawUrl)
+                                ? rawUrl
+                                : rawUrl.startsWith("/")
+                                  ? `${originOf(task.url)}${rawUrl}`
+                                  : "";
+                              const look = CHECK[check.state];
+                              return (
+                                <Pressable
+                                  key={`${check.name}:${idx}`}
+                                  disabled={!resolvedUrl}
+                                  accessibilityRole={resolvedUrl ? "button" : "text"}
+                                  onPress={() => {
+                                    if (resolvedUrl) void openExternalUrl(resolvedUrl);
+                                  }}
+                                  style={(state) => ({
+                                    height: 32,
+                                    flexDirection: "row",
+                                    alignItems: "center",
+                                    gap: 8,
+                                    paddingHorizontal: 14,
+                                    backgroundColor:
+                                      resolvedUrl && state.pressed
+                                        ? pressedFill(theme)
+                                        : resolvedUrl && isHovered(state)
+                                          ? hoverFill(theme)
+                                          : "transparent",
+                                  })}
+                                >
+                                  <Icon
+                                    name={look.icon}
+                                    size={14}
+                                    color={toneColor(theme, look.tone)}
+                                  />
+                                  <Text
+                                    numberOfLines={1}
+                                    style={{
+                                      color: theme.colors.foreground,
+                                      fontSize: fs.base - 0.5,
+                                      fontWeight: "400",
+                                      flexShrink: 1,
+                                    }}
+                                  >
+                                    {check.name}
+                                  </Text>
+                                  {check.description ? (
+                                    <Text
+                                      numberOfLines={1}
+                                      style={{
+                                        flex: 1,
+                                        color: theme.colors.foregroundMuted,
+                                        fontSize: fs.sm - 0.5,
+                                        fontWeight: "400",
+                                      }}
+                                    >
+                                      {check.description}
+                                    </Text>
+                                  ) : (
+                                    <View style={{ flex: 1 }} />
+                                  )}
+                                  {resolvedUrl ? (
+                                    <Icon
+                                      name="ExternalLink"
+                                      size={12}
+                                      color={theme.colors.foregroundMuted}
+                                    />
+                                  ) : null}
+                                </Pressable>
+                              );
+                            })}
+                          </View>
+                        ))}
+                      </View>
                     ) : null}
                   </View>
                 );
-              })}
-            </View>
-          )
-        ) : detail ? (
-          <View style={{ width: "100%", gap: 12 }}>
-            {metaBarNode}
-            {renderRemark(
-              {
-                key: "op",
-                author: task.author,
-                at: detail.createdAt,
-                body: detail.body,
-                verdict: null,
-                place: null,
-              },
-              "没有说明。",
-            )}
-            {detail.hidden > 0 ? (
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>
-                更早的 {detail.hidden} 条内容请在 Gitea 查看。
-              </Text>
-            ) : null}
-            {detail.thread.map((remark) => renderRemark(remark))}
-            {mergeBoxNode}
+              })() : null}
 
-            {/* Comment Composer */}
-            <View
-              style={{
-                borderRadius: 10,
-                borderWidth: 1,
-                borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surface1,
-                padding: 12,
-                gap: 10,
-              }}
-            >
-              <TextInput
-                value={commentText}
-                onChangeText={(value) => {
-                  setCommentText(value);
-                  drafts.set(itemKey, value);
-                }}
-                placeholder="Comment（支持 Markdown）"
-                placeholderTextColor={theme.colors.foregroundMuted}
-                multiline
-                textAlignVertical="top"
+              {/* Description directly on surface0 — zero outer box */}
+              <View style={{ paddingVertical: 2 }}>
+                {detail.body ? (
+                  <Markdown>{detail.body}</Markdown>
+                ) : (
+                  <Text
+                    style={{
+                      color: theme.colors.foregroundMuted,
+                      fontSize: fs.sm,
+                      fontWeight: "400",
+                    }}
+                  >
+                    暂无描述。
+                  </Text>
+                )}
+              </View>
+
+              {/* Paseo Collapsible Activity Section */}
+              {detail.hidden > 0 || detail.thread.length > 0 ? (
+                <View style={{ gap: 8 }}>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityState={{ expanded: activityOpen }}
+                    onPress={() => setActivityOpen((open) => !open)}
+                    style={(state) => ({
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 7,
+                      paddingVertical: 4,
+                      paddingHorizontal: 2,
+                      borderRadius: 6,
+                      backgroundColor: isHovered(state) ? hoverFill(theme) : "transparent",
+                    })}
+                  >
+                    <Icon
+                      name={activityOpen ? "ChevronDown" : "ChevronRight"}
+                      size={14}
+                      color={theme.colors.foregroundMuted}
+                    />
+                    <Text
+                      style={{
+                        color: theme.colors.foregroundMuted,
+                        fontSize: fs.sm,
+                        fontWeight: "500",
+                      }}
+                    >
+                      活动
+                    </Text>
+                    <View style={{ flex: 1 }} />
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                      {approvals > 0 ? (
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+                          <Icon
+                            name="CircleCheck"
+                            size={12}
+                            color={theme.colors.statusSuccess}
+                          />
+                          <Text style={{ color: theme.colors.statusSuccess, fontSize: fs.sm }}>
+                            {approvals}
+                          </Text>
+                        </View>
+                      ) : null}
+                      {changesRequested > 0 ? (
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+                          <Icon name="CircleX" size={12} color={theme.colors.statusDanger} />
+                          <Text style={{ color: theme.colors.statusDanger, fontSize: fs.sm }}>
+                            {changesRequested}
+                          </Text>
+                        </View>
+                      ) : null}
+                      {commentCount > 0 ? (
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+                          <Icon
+                            name="MessageSquare"
+                            size={11}
+                            color={theme.colors.foregroundMuted}
+                          />
+                          <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>
+                            {commentCount}
+                          </Text>
+                        </View>
+                      ) : null}
+                    </View>
+                  </Pressable>
+
+                  {activityOpen ? (
+                    <View style={{ gap: 8 }}>
+                      {detail.hidden > 0 ? (
+                        <Text
+                          style={{
+                            color: theme.colors.foregroundMuted,
+                            fontSize: fs.sm - 0.5,
+                            fontWeight: "400",
+                          }}
+                        >
+                          更早的 {detail.hidden} 条内容请在 Gitea 查看。
+                        </Text>
+                      ) : null}
+                      {detail.thread.map((remark) => renderActivityCard(remark))}
+                    </View>
+                  ) : null}
+                </View>
+              ) : null}
+
+              {/* Paseo-Composer-Style Comment Box */}
+              <View
                 style={{
-                  minHeight: 96,
-                  backgroundColor: theme.colors.surface2,
-                  color: theme.colors.foreground,
-                  borderColor: theme.colors.border,
+                  borderRadius: RADIUS.lg,
                   borderWidth: 1,
-                  borderRadius: 7,
-                  paddingHorizontal: 10,
-                  paddingVertical: 9,
-                  fontSize: fs.base,
+                  borderColor: hairline(theme),
+                  backgroundColor: theme.colors.surface1,
+                  overflow: "hidden",
                 }}
-              />
-              <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
-                {!task.merged ? (
+              >
+                <TextInput
+                  value={commentText}
+                  onChangeText={(value) => {
+                    setCommentText(value);
+                    drafts.set(itemKey, value);
+                  }}
+                  placeholder="添加评论，支持 Markdown…"
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  multiline
+                  textAlignVertical="top"
+                  style={{
+                    minHeight: 74,
+                    paddingHorizontal: 14,
+                    paddingTop: 12,
+                    paddingBottom: 8,
+                    color: theme.colors.foreground,
+                    fontSize: fs.content,
+                  }}
+                />
+                <View
+                  style={{
+                    paddingHorizontal: 10,
+                    paddingVertical: 8,
+                    borderTopWidth: 1,
+                    borderTopColor: hairline(theme),
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                  }}
+                >
+                  {!task.merged ? (
+                    <ActionButton
+                      theme={theme}
+                      label={task.state === "open" ? "Close" : "Reopen"}
+                      variant="ghost"
+                      size="sm"
+                      onPress={() => setStateTarget(task.state === "open" ? "closed" : "open")}
+                    />
+                  ) : (
+                    <View />
+                  )}
                   <ActionButton
                     theme={theme}
-                    label={task.state === "open" ? "Close" : "Reopen"}
-                    onPress={() => setStateTarget(task.state === "open" ? "closed" : "open")}
+                    label="发表评论"
+                    variant={hasCommentDraft ? "primary" : "secondary"}
+                    size="sm"
+                    disabled={!hasCommentDraft}
+                    loading={commentMutation.isPending}
+                    onPress={() => commentMutation.mutate()}
                   />
-                ) : null}
-                <ActionButton
-                  theme={theme}
-                  label="Comment"
-                  variant="primary"
-                  disabled={!commentText.trim()}
-                  loading={commentMutation.isPending}
-                  onPress={() => commentMutation.mutate()}
-                />
+                </View>
               </View>
             </View>
-          </View>
-        ) : null}
+          ) : null}
+        </View>
       </ScrollView>
 
       {/* More Actions Modal */}
       <Modal title="更多操作" open={moreOpen} onOpenChange={setMoreOpen}>
         <Modal.Content style={{ backgroundColor: theme.colors.surface1 }}>
-          <ActionButton
-            theme={theme}
-            icon="ExternalLink"
-            label="在浏览器中打开"
-            onPress={() => {
-              setMoreOpen(false);
-              void openExternalUrl(task.url);
-            }}
-          />
-          <ActionButton
-            theme={theme}
-            icon="Copy"
-            label="复制链接"
-            onPress={async () => {
-              setMoreOpen(false);
-              try {
-                await copyText(task.url);
-                toast.show("已复制链接", { variant: "success" });
-              } catch {
-                toast.error(`无法复制。网址：${task.url}`);
-              }
-            }}
-          />
-          {!task.merged ? (
+          <View style={{ gap: 8 }}>
             <ActionButton
               theme={theme}
-              icon={task.state === "open" ? "CircleX" : "CircleDot"}
-              label={task.state === "open" ? (pull ? "Close PR" : "Close Issue") : pull ? "Reopen PR" : "Reopen Issue"}
-              variant={task.state === "open" ? "danger" : "outline"}
+              icon="RefreshCw"
+              label="刷新详情"
               onPress={() => {
                 setMoreOpen(false);
-                setStateTarget(task.state === "open" ? "closed" : "open");
+                void refreshAll();
               }}
             />
-          ) : null}
+            {facts?.head ? (
+              <ActionButton
+                theme={theme}
+                icon="GitBranch"
+                label={`复制分支名：${facts.head}`}
+                onPress={async () => {
+                  setMoreOpen(false);
+                  try {
+                    await copyText(facts.head);
+                    toast.show("已复制分支名", { variant: "success" });
+                  } catch {
+                    toast.error(`无法复制。分支：${facts.head}`);
+                  }
+                }}
+              />
+            ) : null}
+            <ActionButton
+              theme={theme}
+              icon="ExternalLink"
+              label="在浏览器中打开"
+              onPress={() => {
+                setMoreOpen(false);
+                void openExternalUrl(task.url);
+              }}
+            />
+            <ActionButton
+              theme={theme}
+              icon="Copy"
+              label="复制链接"
+              onPress={async () => {
+                setMoreOpen(false);
+                try {
+                  await copyText(task.url);
+                  toast.show("已复制链接", { variant: "success" });
+                } catch {
+                  toast.error(`无法复制。网址：${task.url}`);
+                }
+              }}
+            />
+            {!task.merged ? (
+              <ActionButton
+                theme={theme}
+                icon={task.state === "open" ? "CircleX" : "CircleDot"}
+                label={
+                  task.state === "open"
+                    ? pull
+                      ? "Close PR"
+                      : "Close Issue"
+                    : pull
+                      ? "Reopen PR"
+                      : "Reopen Issue"
+                }
+                variant={task.state === "open" ? "outline" : "secondary"}
+                onPress={() => {
+                  setMoreOpen(false);
+                  setStateTarget(task.state === "open" ? "closed" : "open");
+                }}
+              />
+            ) : null}
+          </View>
         </Modal.Content>
       </Modal>
 
@@ -891,6 +1306,12 @@ export function DetailView({
         open={startOpen}
         onOpenChange={setStartOpen}
         task={task}
+        facts={facts}
+        currentWorkspaceId={currentWorkspaceId}
+        linkedWorkspaceId={resolvedLinkedWsId}
+        onLaunched={() => {
+          void queryClient.invalidateQueries({ queryKey: ["gitea-paseo-ws", host.id] });
+        }}
       />
 
       {stateTarget ? (

@@ -2,8 +2,10 @@ import {
   openExternalUrl,
   useActionHandler,
   useActionScope,
+  usePaseo,
   useRpc,
   useSettings,
+  useWorkspace,
   type PluginSurfaceProps,
 } from "@getpaseo/plugin/client";
 import {
@@ -11,6 +13,7 @@ import {
   Icon,
   Modal,
   ScrollView,
+  Shortcut,
   TextInput,
   useToast,
 } from "@getpaseo/plugin/client/ui";
@@ -33,12 +36,12 @@ import {
   type Task,
 } from "../shared/protocol";
 import { blank, formatQuery, pageNumbers, parseQuery, PEOPLE } from "../shared/query";
+import { NewIssueModal, StartAgentModal } from "./action-modals";
 import { errorText, giteaKeys, pullFactsQueue, unwrapResult } from "./api";
-import { MergeModal, NewIssueModal, StartAgentModal } from "./action-modals";
 import { BoardsView } from "./boards-view";
+import { hairline, hoverFill, isHovered, pressedFill, RADIUS, softToneColors } from "./design";
 import { DetailView, type DetailTab } from "./detail-view";
 import { FilterModal } from "./filter-modal";
-import { GITEA_ICON } from "./icons";
 import { NoAccountView } from "./no-account-view";
 import {
   ActionButton,
@@ -47,82 +50,220 @@ import {
   EmptyState,
   ErrorBanner,
   fontSizes,
-  LabelChip,
-  mergeSummary,
-  relativeTime,
+  LabelDot,
+  LiveWorkspacePill,
   reviewSummary,
   SearchablePickerModal,
+  shortRelativeTime,
   SkeletonList,
-  StateBadge,
   stateIconName,
   stateToneColor,
+  StatusPill,
   toneColor,
-  UserAvatar,
   WarningBanner,
 } from "./ui-parts";
 
 type PageKind = "pulls" | "issues" | "projects";
 
-const STATES: [Filters["state"], string][] = [
-  ["open", "Open"],
-  ["closed", "Closed"],
-  ["merged", "Merged"],
-  ["all", "任何"],
-];
-
-function activeFiltersOf(filters: Filters): { label: string; drop: Partial<Filters> }[] {
-  const named: Record<keyof typeof PEOPLE, string> = {
-    author: "Author",
-    assignee: "Assignee",
-    reviewer: "Review requested",
-    reviewedBy: "Reviewed by",
-    mentions: "Mentions",
-  };
-  return [
-    ...(filters.state !== "open"
-      ? [
-          {
-            label: `状态：${STATES.find(([state]) => state === filters.state)?.[1] ?? filters.state}`,
-            drop: { state: "open" } as Partial<Filters>,
-          },
-        ]
-      : []),
-    ...(filters.draft !== null
-      ? [{ label: filters.draft ? "只看 Draft" : "不含 Draft", drop: { draft: null } }]
-      : []),
-    ...(Object.keys(PEOPLE) as (keyof typeof PEOPLE)[])
-      .filter((slot) => filters[slot])
-      .map((slot) => ({
-        label: `${named[slot]}：${filters[slot] === "@me" ? "我" : filters[slot]}`,
-        drop: { [slot]: null },
-      })),
-    ...filters.labels.map((label) => ({
-      label: `Label：${label}`,
-      drop: { labels: filters.labels.filter((other) => other !== label) },
-    })),
-  ];
+interface TriagePreset {
+  id: string;
+  label: string;
+  patch: Partial<Filters>;
 }
 
-function TaskRow({
+const NOBODY: Pick<Filters, "author" | "assignee" | "reviewer" | "reviewedBy" | "mentions"> = {
+  author: null,
+  assignee: null,
+  reviewer: null,
+  reviewedBy: null,
+  mentions: null,
+};
+
+const PR_PRESETS: TriagePreset[] = [
+  { id: "open", label: "进行中", patch: { state: "open", draft: null, ...NOBODY } },
+  {
+    id: "review-me",
+    label: "待审",
+    patch: { state: "open", draft: null, ...NOBODY, reviewer: "@me" },
+  },
+  { id: "mine", label: "我的", patch: { state: "open", draft: null, ...NOBODY, author: "@me" } },
+  { id: "merged", label: "已合并", patch: { state: "merged", draft: null, ...NOBODY } },
+  { id: "all", label: "全部", patch: { state: "all", draft: null, ...NOBODY } },
+];
+
+const ISSUE_PRESETS: TriagePreset[] = [
+  { id: "open", label: "进行中", patch: { state: "open", draft: null, ...NOBODY } },
+  {
+    id: "assigned",
+    label: "指派我",
+    patch: { state: "open", draft: null, ...NOBODY, assignee: "@me" },
+  },
+  { id: "mine", label: "我的", patch: { state: "open", draft: null, ...NOBODY, author: "@me" } },
+  { id: "closed", label: "已关闭", patch: { state: "closed", draft: null, ...NOBODY } },
+  { id: "all", label: "全部", patch: { state: "all", draft: null, ...NOBODY } },
+];
+
+function isPresetActive(filters: Filters, preset: TriagePreset): boolean {
+  const keys = Object.keys(preset.patch) as (keyof Filters)[];
+  return keys.every((k) => filters[k] === preset.patch[k]);
+}
+
+function extraFiltersOf(filters: Filters): { label: string; drop: Partial<Filters> }[] {
+  const named: Record<keyof typeof PEOPLE, string> = {
+    author: "作者",
+    assignee: "负责人",
+    reviewer: "待审",
+    reviewedBy: "已审",
+    mentions: "提及",
+  };
+  const items: { label: string; drop: Partial<Filters> }[] = [];
+  if (filters.state === "closed" && filters.kind === "pulls") {
+    items.push({ label: "已关闭", drop: { state: "open" } });
+  }
+  if (filters.draft !== null) {
+    items.push({
+      label: filters.draft ? "仅 Draft" : "不含 Draft",
+      drop: { draft: null },
+    });
+  }
+  for (const slot of Object.keys(PEOPLE) as (keyof typeof PEOPLE)[]) {
+    const val = filters[slot];
+    if (val && val !== "@me") {
+      items.push({ label: `${named[slot]}:${val}`, drop: { [slot]: null } });
+    }
+  }
+  if (filters.kind === "pulls" && filters.assignee === "@me") {
+    items.push({ label: "指派我", drop: { assignee: null } });
+  }
+  if (filters.reviewedBy === "@me") {
+    items.push({ label: "已审", drop: { reviewedBy: null } });
+  }
+  if (filters.mentions === "@me") {
+    items.push({ label: "提到我", drop: { mentions: null } });
+  }
+  for (const label of filters.labels) {
+    items.push({
+      label,
+      drop: { labels: filters.labels.filter((other) => other !== label) },
+    });
+  }
+  return items;
+}
+
+function shortRepoName(repo: string): string {
+  return repo.includes("/") ? repo.split("/")[1] : repo;
+}
+
+function pathBasename(path: string | null | undefined): string {
+  if (!path) return "";
+  const parts = path.replace(/[\\/]+$/, "").split(/[\\/]/);
+  return parts[parts.length - 1] ?? "";
+}
+
+function readMetaLink(metadata: Readonly<Record<string, unknown>> | null | undefined): {
+  repo: string;
+  number: number;
+  kind: Kind;
+} | null {
+  if (!metadata || typeof metadata !== "object") return null;
+  const repo = metadata["gitea.repo"];
+  const num = metadata["gitea.number"];
+  const kind = metadata["gitea.kind"];
+  if (typeof repo !== "string" || typeof num !== "number" || !Number.isFinite(num)) {
+    return null;
+  }
+  return {
+    repo,
+    number: num,
+    kind: kind === "issues" ? "issues" : "pulls",
+  };
+}
+
+function CurrentWorkspaceLinkBanner({
+  theme,
+  workspaceId,
+  onOpen,
+}: {
+  theme: PluginSurfaceProps["theme"];
+  workspaceId: string;
+  onOpen: (link: { repo: string; number: number; kind: Kind }) => void;
+}) {
+  const fs = fontSizes(theme);
+  const encoded = useWorkspace(workspaceId, (ws) => {
+    const link = readMetaLink(ws.metadata);
+    return link ? `${link.kind}|${link.repo}|${link.number}` : null;
+  });
+  if (!encoded) return null;
+  const [kind, repo, numStr] = encoded.split("|");
+  const num = Number(numStr);
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      onPress={() => onOpen({ repo, number: num, kind: kind === "issues" ? "issues" : "pulls" })}
+      style={(state) => ({
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 7,
+        paddingHorizontal: 10,
+        paddingVertical: 7,
+        marginHorizontal: 8,
+        marginTop: 8,
+        borderRadius: RADIUS.sm,
+        borderWidth: 1,
+        borderColor: hairline(theme),
+        backgroundColor: state.pressed
+          ? pressedFill(theme)
+          : isHovered(state)
+            ? theme.colors.surface2
+            : theme.colors.surface1,
+      })}
+    >
+      <Icon
+        name={kind === "issues" ? "CircleDot" : "GitPullRequest"}
+        size={13}
+        color={theme.colors.foregroundMuted}
+      />
+      <Text
+        numberOfLines={1}
+        style={{ flex: 1, color: theme.colors.foregroundMuted, fontSize: fs.sm - 1 }}
+      >
+        已关联{" "}
+        <Text style={{ color: theme.colors.foreground, fontWeight: "500", fontFamily: "monospace" }}>
+          {shortRepoName(repo)}#{num}
+        </Text>
+      </Text>
+      <Icon name="ChevronRight" size={13} color={theme.colors.foregroundMuted} />
+    </Pressable>
+  );
+}
+
+function TaskFeedItem({
   theme,
   host,
-  compact,
+  navigation,
   task,
   showRepo,
+  isSplit,
+  isNarrow,
+  selected,
+  linkedWorkspaceId,
+  findLinkedWorkspace,
   onOpen,
   onStart,
-  onMore,
-  onMerge,
 }: {
   theme: PluginSurfaceProps["theme"];
   host: PluginSurfaceProps["host"];
-  compact: boolean;
+  navigation?: PluginSurfaceProps["navigation"];
   task: Task;
   showRepo: boolean;
+  isSplit: boolean;
+  isNarrow: boolean;
+  selected: boolean;
+  linkedWorkspaceId: string | null;
+  findLinkedWorkspace: (task: Task, headBranch?: string) => string | null;
   onOpen: (tab?: DetailTab) => void;
-  onStart: () => void;
-  onMore: () => void;
-  onMerge: (facts: PullFacts) => void;
+  onStart: (facts: PullFacts | null) => void;
 }) {
   const fs = fontSizes(theme);
   const fetchPullFacts = useRpc(pullFactsRpc);
@@ -141,308 +282,191 @@ function TaskRow({
     retry: false,
   });
 
-  const facts = factsQuery.data;
+  const facts = factsQuery.data ?? null;
   const review = facts ? reviewSummary(facts.reviewers) : null;
   const checks = facts ? checkSummary(facts.checks) : null;
-  const merge = facts ? mergeSummary(task, facts) : null;
-
-  if (compact) {
-    return (
-      <Pressable
-        accessibilityRole="button"
-        onPress={() => onOpen("talk")}
-        style={({ pressed }) => ({
-          padding: 12,
-          borderRadius: 10,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface1,
-          gap: 8,
-          opacity: pressed ? 0.82 : 1,
-        })}
-      >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          <Icon name={stateIconName(task)} size={14} color={color} />
-          <Text style={{ color, fontSize: fs.sm, fontWeight: "600" }}>#{task.number}</Text>
-          {showRepo ? (
-            <Text
-              numberOfLines={1}
-              style={{ flex: 1, color: theme.colors.foregroundMuted, fontSize: fs.sm }}
-            >
-              {task.repo}
-            </Text>
-          ) : (
-            <View style={{ flex: 1 }} />
-          )}
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>
-            {relativeTime(task.updatedAt)}
-          </Text>
-        </View>
-
-        <Text
-          numberOfLines={2}
-          style={{ color: theme.colors.foreground, fontSize: fs.base, fontWeight: "600" }}
-        >
-          {task.title}
-        </Text>
-
-        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-          <UserAvatar theme={theme} hostId={host.id} user={task.author} size={16} />
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>
-            {task.author.login}
-          </Text>
-          {task.draft ? (
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>Draft</Text>
-          ) : null}
-          {facts ? (
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>
-              <Text style={{ color: theme.colors.statusSuccess }}>+{facts.additions}</Text>{" "}
-              <Text style={{ color: theme.colors.statusDanger }}>−{facts.deletions}</Text>
-            </Text>
-          ) : null}
-          {task.labels.slice(0, 3).map((label) => (
-            <LabelChip key={label.name} theme={theme} label={label} />
-          ))}
-        </View>
-
-        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-          {pull && checks ? (
-            <Pressable
-              onPress={() => onOpen("checks")}
-              style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
-            >
-              <Icon name={checks.icon} size={13} color={toneColor(theme, checks.tone)} />
-              <Text style={{ color: toneColor(theme, checks.tone), fontSize: fs.sm }}>
-                {checks.text}
-              </Text>
-            </Pressable>
-          ) : null}
-          {pull && review && facts && facts.reviewers.length > 0 ? (
-            <Text style={{ color: toneColor(theme, review.tone), fontSize: fs.sm }}>
-              {review.text}
-            </Text>
-          ) : null}
-          {pull && merge && facts ? (
-            <Pressable
-              onPress={() => (merge.ready ? onMerge(facts) : onOpen("talk"))}
-              style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
-            >
-              <Icon name="GitMerge" size={13} color={toneColor(theme, merge.tone)} />
-              <Text style={{ color: toneColor(theme, merge.tone), fontSize: fs.sm, fontWeight: "600" }}>
-                {merge.text}
-              </Text>
-            </Pressable>
-          ) : null}
-          {!pull ? <AvatarStack theme={theme} hostId={host.id} users={task.assignees} size={18} /> : null}
-          <View style={{ flex: 1 }} />
-          <ActionButton theme={theme} label="开始" afterIcon="ArrowRight" size="sm" onPress={onStart} />
-          <ActionButton
-            theme={theme}
-            icon="Ellipsis"
-            variant="ghost"
-            size="sm"
-            accessibilityLabel="更多操作"
-            onPress={onMore}
-          />
-        </View>
-      </Pressable>
-    );
-  }
+  const resolvedWsId = linkedWorkspaceId ?? (facts ? findLinkedWorkspace(task, facts.head) : null);
+  const maxLabels = isSplit ? 1 : 2;
 
   return (
     <Pressable
       accessibilityRole="button"
+      accessibilityState={{ selected }}
       onPress={() => onOpen("talk")}
-      style={({ pressed }) => ({
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 10,
-        paddingHorizontal: 12,
-        paddingVertical: 10,
-        borderBottomWidth: 1,
-        borderBottomColor: theme.colors.border,
-        backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
+      style={(state) => ({
+        paddingHorizontal: 10,
+        paddingVertical: 9,
+        borderRadius: RADIUS.sm,
+        backgroundColor: selected
+          ? theme.colors.surface2
+          : state.pressed
+            ? pressedFill(theme)
+            : isHovered(state)
+              ? hoverFill(theme)
+              : "transparent",
+        gap: 4,
       })}
     >
-      {/* ID */}
-      <View style={{ width: 68, flexDirection: "row", alignItems: "center", gap: 4 }}>
-        <Icon name={stateIconName(task)} size={13} color={color} />
-        <Text numberOfLines={1} style={{ color, fontSize: fs.sm, fontWeight: "600" }}>
-          #{task.number}
-        </Text>
-      </View>
-
-      {/* Title / Context */}
-      <View style={{ flex: 1, minWidth: 180, gap: 4 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          <Text
-            numberOfLines={1}
-            style={{ flexShrink: 1, color: theme.colors.foreground, fontSize: fs.base, fontWeight: "600" }}
-          >
-            {task.title}
-          </Text>
-          {tone === "merged" || tone === "closed" ? <StateBadge theme={theme} task={task} /> : null}
-          {showRepo ? (
-            <Text
-              numberOfLines={1}
-              style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm, flexShrink: 1 }}
-            >
-              {task.repo}
-            </Text>
-          ) : null}
-        </View>
-        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-          <UserAvatar theme={theme} hostId={host.id} user={task.author} size={15} />
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>
-            {task.author.login}
-          </Text>
-          {task.draft ? (
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>Draft</Text>
-          ) : null}
-          {facts ? (
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>
-              <Text style={{ color: theme.colors.statusSuccess }}>+{facts.additions}</Text>{" "}
-              <Text style={{ color: theme.colors.statusDanger }}>−{facts.deletions}</Text>
-            </Text>
-          ) : null}
-          {task.labels.slice(0, 3).map((label) => (
-            <LabelChip key={label.name} theme={theme} label={label} />
-          ))}
-          {task.labels.length > 3 ? (
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>
-              +{task.labels.length - 3}
-            </Text>
-          ) : null}
-          {task.comments > 0 ? (
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
-              <Icon name="MessageSquare" size={12} color={theme.colors.foregroundMuted} />
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>
-                {task.comments}
+      {(state) => {
+        const hovered = isHovered(state);
+        return (
+          <>
+            {/* Line 1: state icon · title · checks icon · compact time */}
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
+              <Icon name={stateIconName(task)} size={14} color={color} />
+              <Text
+                numberOfLines={1}
+                style={{
+                  flex: 1,
+                  color: theme.colors.foreground,
+                  fontSize: fs.base - 0.5,
+                  fontWeight: selected ? "500" : "400",
+                }}
+              >
+                {task.title}
+              </Text>
+              {pull && checks && !checks.empty ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`Checks：${checks.text}`}
+                  onPress={(e) => {
+                    e.stopPropagation();
+                    onOpen("checks");
+                  }}
+                  hitSlop={4}
+                >
+                  <Icon name={checks.icon} size={12} color={toneColor(theme, checks.tone)} />
+                </Pressable>
+              ) : null}
+              <Text
+                numberOfLines={1}
+                style={{
+                  color: theme.colors.foregroundMuted,
+                  fontSize: fs.sm - 1,
+                }}
+              >
+                {shortRelativeTime(task.updatedAt)}
               </Text>
             </View>
-          ) : null}
-        </View>
-      </View>
 
-      {pull ? (
-        <>
-          <View style={{ width: 136, gap: 2 }}>
-            {facts ? (
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            {/* Line 2: #id · repo · author · comments · label dots | ws / avatars / hover Sparkles */}
+            <View
+              style={{
+                paddingLeft: 21,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 5,
+                minHeight: 20,
+              }}
+            >
+              <Text
+                numberOfLines={1}
+                style={{
+                  color: theme.colors.foregroundMuted,
+                  fontSize: fs.sm - 1,
+                  fontFamily: "monospace",
+                }}
+              >
+                #{task.number}
+              </Text>
+              {showRepo ? (
+                <>
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm - 1 }}>·</Text>
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      color: theme.colors.foregroundMuted,
+                      fontSize: fs.sm - 1,
+                      flexShrink: 1,
+                    }}
+                  >
+                    {shortRepoName(task.repo)}
+                  </Text>
+                </>
+              ) : null}
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm - 1 }}>·</Text>
+              <Text
+                numberOfLines={1}
+                style={{
+                  color: theme.colors.foregroundMuted,
+                  fontSize: fs.sm - 1,
+                  flexShrink: 1,
+                }}
+              >
+                {task.author.login}
+              </Text>
+              {task.comments > 0 ? (
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 2.5, marginLeft: 2 }}>
+                  <Icon name="MessageSquare" size={10} color={theme.colors.foregroundMuted} />
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm - 1 }}>
+                    {task.comments}
+                  </Text>
+                </View>
+              ) : null}
+              {task.labels.slice(0, maxLabels).map((label) => (
+                <LabelDot key={label.name} theme={theme} label={label} />
+              ))}
+
+              <View style={{ flex: 1, minWidth: 4 }} />
+
+              {resolvedWsId ? (
+                <LiveWorkspacePill
+                  theme={theme}
+                  hostId={host.id}
+                  workspaceId={resolvedWsId}
+                  navigation={navigation}
+                  subtle
+                />
+              ) : pull && facts && facts.reviewers.length > 0 ? (
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                  <AvatarStack
+                    theme={theme}
+                    hostId={host.id}
+                    users={facts.reviewers.slice(0, 2).map((r) => r.user)}
+                    size={16}
+                  />
+                  {review && !review.empty ? (
+                    <Icon name={review.icon} size={11} color={toneColor(theme, review.tone)} />
+                  ) : null}
+                </View>
+              ) : !pull && task.assignees.length > 0 ? (
                 <AvatarStack
                   theme={theme}
                   hostId={host.id}
-                  users={facts.reviewers.map((r) => r.user)}
-                  size={18}
+                  users={task.assignees.slice(0, 2)}
+                  size={16}
                 />
-                {review ? (
-                  <Text
-                    numberOfLines={1}
-                    style={{ flex: 1, color: toneColor(theme, review.tone), fontSize: fs.sm }}
-                  >
-                    {review.text}
-                  </Text>
-                ) : null}
-              </View>
-            ) : factsQuery.isError ? (
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>—</Text>
-            ) : (
-              <View
-                style={{
-                  height: 10,
-                  width: 72,
-                  borderRadius: 4,
-                  backgroundColor: theme.colors.surface2,
-                }}
-              />
-            )}
-          </View>
+              ) : null}
 
-          <View style={{ width: 104 }}>
-            {checks ? (
-              <Pressable
-                onPress={() => onOpen("checks")}
-                style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
-              >
-                <Icon name={checks.icon} size={13} color={toneColor(theme, checks.tone)} />
-                <Text numberOfLines={1} style={{ color: toneColor(theme, checks.tone), fontSize: fs.sm }}>
-                  {checks.text}
-                </Text>
-              </Pressable>
-            ) : factsQuery.isError ? (
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>—</Text>
-            ) : (
-              <View
-                style={{
-                  height: 10,
-                  width: 60,
-                  borderRadius: 4,
-                  backgroundColor: theme.colors.surface2,
-                }}
-              />
-            )}
-          </View>
-
-          <View style={{ width: 108 }}>
-            {merge && facts ? (
-              <Pressable
-                onPress={() => (merge.ready ? onMerge(facts) : onOpen("talk"))}
-                style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
-              >
-                <Icon name="GitMerge" size={13} color={toneColor(theme, merge.tone)} />
-                <Text numberOfLines={1} style={{ color: toneColor(theme, merge.tone), fontSize: fs.sm, fontWeight: "500" }}>
-                  {merge.text}
-                </Text>
-              </Pressable>
-            ) : factsQuery.isError ? (
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>—</Text>
-            ) : (
-              <View
-                style={{
-                  height: 10,
-                  width: 64,
-                  borderRadius: 4,
-                  backgroundColor: theme.colors.surface2,
-                }}
-              />
-            )}
-          </View>
-        </>
-      ) : (
-        <>
-          <View style={{ width: 110 }}>
-            {task.assignees.length > 0 ? (
-              <AvatarStack theme={theme} hostId={host.id} users={task.assignees} size={18} />
-            ) : (
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>—</Text>
-            )}
-          </View>
-          <View style={{ width: 88 }}>
-            <StateBadge theme={theme} task={task} />
-          </View>
-        </>
-      )}
-
-      {/* Updated */}
-      <Text
-        numberOfLines={1}
-        style={{ width: 72, color: theme.colors.foregroundMuted, fontSize: fs.sm }}
-      >
-        {relativeTime(task.updatedAt)}
-      </Text>
-
-      {/* Actions */}
-      <View style={{ width: 92, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 4 }}>
-        <ActionButton theme={theme} label="开始" size="sm" onPress={onStart} />
-        <ActionButton
-          theme={theme}
-          icon="Ellipsis"
-          variant="ghost"
-          size="sm"
-          accessibilityLabel="更多操作"
-          onPress={onMore}
-        />
-      </View>
+              {hovered || isNarrow ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="交给 Agent 处理"
+                  onPress={(e) => {
+                    e.stopPropagation();
+                    onStart(facts);
+                  }}
+                  hitSlop={4}
+                  style={(btnState) => ({
+                    width: 22,
+                    height: 22,
+                    borderRadius: 6,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    backgroundColor: btnState.pressed
+                      ? pressedFill(theme)
+                      : isHovered(btnState)
+                        ? theme.colors.surface1
+                        : "transparent",
+                  })}
+                >
+                  <Icon name="Sparkles" size={12} color={theme.colors.foregroundMuted} />
+                </Pressable>
+              ) : null}
+            </View>
+          </>
+        );
+      }}
     </Pressable>
   );
 }
@@ -460,13 +484,19 @@ export function GiteaApp({
   layout,
   navigation,
   params,
+  workspaceId,
   workspaceCwd,
+  workspaceBranch,
 }: PluginSurfaceProps & {
   params?: GiteaLaunchParams;
+  workspaceId?: string | null;
   workspaceCwd?: string | null;
+  workspaceBranch?: string | null;
+  workspaceName?: string | null;
 }) {
   const fs = fontSizes(theme);
   const toast = useToast();
+  const paseo = usePaseo();
   const queryClient = useQueryClient();
   const viewSettings = useSettings(giteaViewSettings);
   const hostSettings = useSettings(giteaHostSettings);
@@ -477,6 +507,7 @@ export function GiteaApp({
   const fetchTasks = useRpc(tasksRpc);
   const fetchTaskDetail = useRpc(taskRpc);
 
+  const [containerWidth, setContainerWidth] = useState(0);
   const [pageKind, setPageKind] = useState<PageKind>("pulls");
   const [repo, setRepo] = useState<string | null>(null);
   const [panelRepoOverride, setPanelRepoOverride] = useState<string | null | undefined>(undefined);
@@ -486,17 +517,25 @@ export function GiteaApp({
   const [pageNum, setPageNum] = useState(1);
   const [prefsHydrated, setPrefsHydrated] = useState(false);
 
-  const [searchDraft, setSearchDraft] = useState("is:pr is:open");
+  const [searchText, setSearchText] = useState("");
   const searchRef = useRef<NativeTextInput>(null);
   const [selectedTask, setSelectedTask] = useState<{ task: Task; tab: DetailTab } | null>(null);
+  const [detailExpanded, setDetailExpanded] = useState(false);
   const [repoPickerOpen, setRepoPickerOpen] = useState(false);
   const [filterOpen, setFilterOpen] = useState(false);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [newIssueOpen, setNewIssueOpen] = useState(false);
-  const [startTask, setStartTask] = useState<Task | null>(null);
-  const [moreTask, setMoreTask] = useState<Task | null>(null);
-  const [mergeTarget, setMergeTarget] = useState<{ task: Task; facts: PullFacts } | null>(null);
+  const [startTarget, setStartTarget] = useState<{ task: Task; facts: PullFacts | null } | null>(
+    null,
+  );
   const [lastParamKey, setLastParamKey] = useState("");
+
+  const activeKind: Kind = pageKind === "issues" ? "issues" : "pulls";
+  const activeQueryString = activeKind === "issues" ? issueQuery : pullQuery;
+  const parsedFilters = useMemo(
+    () => parseQuery(activeQueryString, activeKind),
+    [activeQueryString, activeKind],
+  );
 
   // Hydrate persisted device view preferences once ready
   useEffect(() => {
@@ -508,21 +547,24 @@ export function GiteaApp({
       setPullQuery(viewSettings.values.pullQuery);
       setIssueQuery(viewSettings.values.issueQuery);
       setBoardId(viewSettings.values.boardId);
-      setSearchDraft(
+      const q =
         viewSettings.values.page === "issues"
           ? viewSettings.values.issueQuery
-          : viewSettings.values.pullQuery,
-      );
+          : viewSettings.values.pullQuery;
+      const k: Kind = viewSettings.values.page === "issues" ? "issues" : "pulls";
+      setSearchText(parseQuery(q, k).text);
     }
   }, [prefsHydrated, viewSettings]);
 
-  const persistView = (patch: Partial<{
-    page: PageKind;
-    repo: string | null;
-    pullQuery: string;
-    issueQuery: string;
-    boardId: number | null;
-  }>) => {
+  const persistView = (
+    patch: Partial<{
+      page: PageKind;
+      repo: string | null;
+      pullQuery: string;
+      issueQuery: string;
+      boardId: number | null;
+    }>,
+  ) => {
     if (patch.page !== undefined) setPageKind(patch.page);
     if (patch.repo !== undefined) setRepo(patch.repo);
     if (patch.pullQuery !== undefined) setPullQuery(patch.pullQuery);
@@ -550,11 +592,59 @@ export function GiteaApp({
     retry: false,
   });
 
+  const autoDetectedRepo = detectRepoQuery.data?.repo ?? null;
+  const isUsingAutoRepo = Boolean(
+    workspaceCwd && panelRepoOverride === undefined && autoDetectedRepo,
+  );
   const effectiveRepo = workspaceCwd
     ? panelRepoOverride !== undefined
       ? panelRepoOverride
-      : (detectRepoQuery.data?.repo ?? repo)
+      : (autoDetectedRepo ?? repo)
     : repo;
+
+  // Live Paseo workspace index (fetched once per host, not per row)
+  const workspacesQuery = useQuery({
+    queryKey: ["gitea-paseo-ws", host.id],
+    queryFn: async () => {
+      const res = await paseo.workspaces.list();
+      return res.entries.filter((ws) => !ws.background);
+    },
+    enabled: Boolean(account),
+    staleTime: 15_000,
+    retry: false,
+  });
+
+  const { wsByTaskKey, wsByRepoBranch } = useMemo(() => {
+    const byKey = new Map<string, string>();
+    const byBranch = new Map<string, string>();
+    for (const ws of workspacesQuery.data ?? []) {
+      const link = readMetaLink(ws.metadata);
+      if (link) {
+        const k = `${link.repo}#${link.number}`;
+        if (!byKey.has(k)) byKey.set(k, ws.id);
+      }
+      if (ws.branch) {
+        const leaf = (
+          ws.projectDisplayName || pathBasename(ws.workspaceDirectory)
+        ).toLowerCase();
+        if (leaf) {
+          const bk = `${leaf}:${ws.branch.toLowerCase()}`;
+          if (!byBranch.has(bk)) byBranch.set(bk, ws.id);
+        }
+      }
+    }
+    return { wsByTaskKey: byKey, wsByRepoBranch: byBranch };
+  }, [workspacesQuery.data]);
+
+  const findLinkedWorkspace = (task: Task, headBranch?: string): string | null => {
+    const direct = wsByTaskKey.get(keyOf(task));
+    if (direct) return direct;
+    if (headBranch) {
+      const leaf = shortRepoName(task.repo).toLowerCase();
+      return wsByRepoBranch.get(`${leaf}:${headBranch.toLowerCase()}`) ?? null;
+    }
+    return null;
+  };
 
   // Handle screen launch params (e.g., from /gitea owner/repo#12 or ComposerPill)
   const paramKey = params
@@ -565,8 +655,9 @@ export function GiteaApp({
     setLastParamKey(paramKey);
     if (params?.q) {
       setSelectedTask(null);
+      setDetailExpanded(false);
       setPullQuery(params.q);
-      setSearchDraft(params.q);
+      setSearchText(parseQuery(params.q, "pulls").text);
       setPageKind("pulls");
       setPageNum(1);
       return;
@@ -589,13 +680,9 @@ export function GiteaApp({
     staleTime: 5 * 60 * 1000,
   });
 
-  const activeKind: Kind = pageKind === "issues" ? "issues" : "pulls";
-  const activeQueryString = activeKind === "issues" ? issueQuery : pullQuery;
-
   const filters = useMemo<Filters>(() => {
-    const parsed = parseQuery(activeQueryString, activeKind);
-    return { ...parsed, repo: parsed.repo ?? effectiveRepo };
-  }, [activeQueryString, activeKind, effectiveRepo]);
+    return { ...parsedFilters, repo: parsedFilters.repo ?? effectiveRepo };
+  }, [parsedFilters, effectiveRepo]);
 
   const tasksQuery = useQuery({
     queryKey: giteaKeys.tasks(host.id, filters, pageNum),
@@ -603,20 +690,60 @@ export function GiteaApp({
     enabled: Boolean(account) && pageKind !== "projects",
   });
 
-  // Debounce search typing into active query
+  const isNarrow = layout.compact || (containerWidth > 0 && containerWidth < 680);
+  const isSplit =
+    !layout.compact && containerWidth >= 960 && pageKind !== "projects" && !detailExpanded;
+
+  // Auto-select first task in Split View when list loads and nothing is selected
+  const taskPage = tasksQuery.data;
   useEffect(() => {
-    if (searchDraft.trim() === activeQueryString.trim()) return;
+    if (!isSplit || !taskPage || taskPage.items.length === 0) return;
+    if (selectedTask) return;
+    setSelectedTask({ task: taskPage.items[0], tab: "talk" });
+  }, [isSplit, taskPage, selectedTask]);
+
+  const setQueryString = (next: string) => {
+    setPageNum(1);
+    if (activeKind === "issues") persistView({ issueQuery: next });
+    else persistView({ pullQuery: next });
+  };
+
+  const applyFilterPatch = (patch: Partial<Filters>) => {
+    const nextFilters = { ...parsedFilters, ...patch };
+    const nextQuery = formatQuery(nextFilters);
+    if (patch.text !== undefined) setSearchText(patch.text);
+    setQueryString(nextQuery);
+  };
+
+  // Debounce free-text search into query string while preserving structured filters
+  useEffect(() => {
+    const trimmed = searchText.trim();
+    if (trimmed === parsedFilters.text.trim()) return;
     const timer = setTimeout(() => {
-      setPageNum(1);
-      if (activeKind === "issues") persistView({ issueQuery: searchDraft.trim() });
-      else persistView({ pullQuery: searchDraft.trim() });
-    }, 300);
+      if (
+        /(?:^|\s)(?:is|state|draft|label|repo|author|assignee|review-requested|reviewed-by|mentions):/i.test(
+          trimmed,
+        )
+      ) {
+        const reparsed = parseQuery(trimmed, activeKind);
+        const merged: Filters = {
+          ...parsedFilters,
+          ...reparsed,
+          state: reparsed.state !== "all" ? reparsed.state : parsedFilters.state,
+          labels: reparsed.labels.length > 0 ? reparsed.labels : parsedFilters.labels,
+        };
+        setQueryString(formatQuery(merged));
+      } else {
+        setQueryString(formatQuery({ ...parsedFilters, text: trimmed }));
+      }
+    }, 280);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchDraft]);
+  }, [searchText]);
 
-  // Action scope for Mod+F shortcut
-  const listScope = useActionScope("gitea-list", { active: !selectedTask && pageKind !== "projects" });
+  const listScope = useActionScope("gitea-list", {
+    active: (isSplit || !selectedTask) && pageKind !== "projects",
+  });
   useActionHandler(
     "search.focus",
     () => {
@@ -633,6 +760,7 @@ export function GiteaApp({
     );
     if (ok) {
       setSelectedTask(null);
+      setDetailExpanded(false);
       await queryClient.invalidateQueries({ queryKey: ["gitea", host.id] });
       toast.show("已切换 Gitea 登录", { variant: "success" });
     } else {
@@ -640,23 +768,12 @@ export function GiteaApp({
     }
   };
 
-  const setQueryString = (next: string) => {
-    setSearchDraft(next);
-    setPageNum(1);
-    if (activeKind === "issues") persistView({ issueQuery: next });
-    else persistView({ pullQuery: next });
-  };
-
-  const applyFilterPatch = (patch: Partial<Filters>) => {
-    const parsed = parseQuery(activeQueryString, activeKind);
-    setQueryString(formatQuery({ ...parsed, ...patch }));
-  };
-
   const refreshAll = async () => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ["gitea", host.id, "pullFacts"] }),
       queryClient.invalidateQueries({ queryKey: ["gitea", host.id, "repoFacts"] }),
       queryClient.invalidateQueries({ queryKey: ["gitea", host.id, "tasks"] }),
+      queryClient.invalidateQueries({ queryKey: ["gitea-paseo-ws", host.id] }),
       reposQuery.refetch(),
     ]);
   };
@@ -683,81 +800,114 @@ export function GiteaApp({
     );
   }
 
-  if (selectedTask) {
+  // Non-split drill-down detail view
+  if (!isSplit && selectedTask) {
     return (
-      <DetailView
-        theme={theme}
-        host={host}
-        layout={layout}
-        navigation={navigation}
-        initialTask={selectedTask.task}
-        initialTab={selectedTask.tab}
-        onBack={() => setSelectedTask(null)}
-        onChanged={() => {
-          void queryClient.invalidateQueries({ queryKey: ["gitea", host.id, "pullFacts"] });
-          void queryClient.invalidateQueries({ queryKey: ["gitea", host.id, "tasks"] });
+      <View
+        style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
+        onLayout={(e) => {
+          const w = e.nativeEvent.layout.width;
+          if (Math.abs(w - containerWidth) > 2) setContainerWidth(w);
         }}
-      />
+      >
+        <DetailView
+          key={keyOf(selectedTask.task)}
+          theme={theme}
+          host={host}
+          layout={layout}
+          navigation={navigation}
+          initialTask={selectedTask.task}
+          initialTab={selectedTask.tab}
+          embedded={false}
+          expanded={detailExpanded}
+          onToggleExpand={containerWidth >= 960 ? () => setDetailExpanded(false) : undefined}
+          linkedWorkspaceId={findLinkedWorkspace(selectedTask.task)}
+          findLinkedWorkspace={findLinkedWorkspace}
+          currentWorkspaceId={workspaceId ?? null}
+          onBack={() => {
+            setSelectedTask(null);
+            setDetailExpanded(false);
+          }}
+          onChanged={() => {
+            void queryClient.invalidateQueries({ queryKey: ["gitea", host.id, "pullFacts"] });
+            void queryClient.invalidateQueries({ queryKey: ["gitea", host.id, "tasks"] });
+            void queryClient.invalidateQueries({ queryKey: ["gitea-paseo-ws", host.id] });
+          }}
+        />
+      </View>
     );
   }
 
   const repos = reposQuery.data ?? [];
-  const activeBadges = pageKind === "projects" ? [] : activeFiltersOf(parseQuery(activeQueryString, activeKind));
-  const taskPage = tasksQuery.data;
+  const presets = activeKind === "issues" ? ISSUE_PRESETS : PR_PRESETS;
+  const extraBadges = pageKind === "projects" ? [] : extraFiltersOf(parsedFilters);
   const totalPages = taskPage ? Math.max(1, Math.ceil(taskPage.total / taskPage.pageSize)) : 1;
+  const repoLabel = effectiveRepo ? shortRepoName(effectiveRepo) : "全部仓库";
+  const accentColors = softToneColors(theme, "accent");
 
-  return (
-    <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
-      {/* Header Band */}
-      <View
-        style={{
-          flexDirection: "row",
-          flexWrap: "wrap",
-          alignItems: "center",
-          gap: 8,
-          paddingHorizontal: layout.compact ? 12 : 18,
-          paddingVertical: 10,
-          borderBottomWidth: 1,
-          borderBottomColor: theme.colors.border,
-          backgroundColor: theme.colors.surface1,
-        }}
-      >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          <Icon icon={GITEA_ICON} size={18} />
-          <Text style={{ color: theme.colors.foreground, fontSize: fs.lg, fontWeight: "700" }}>
-            Gitea
-          </Text>
-        </View>
-
-        <ActionButton
-          theme={theme}
-          icon="FolderGit2"
-          afterIcon="ChevronDown"
-          label={effectiveRepo ?? "全部 repo"}
-          size="sm"
-          onPress={() => setRepoPickerOpen(true)}
-          style={{ maxWidth: 220 }}
-        />
-
-        <ActionButton
-          theme={theme}
-          icon="ExternalLink"
-          variant="ghost"
-          size="sm"
-          accessibilityLabel="在浏览器中打开 Gitea"
-          onPress={() => void openExternalUrl(effectiveRepo ? `${account.url}/${effectiveRepo}` : account.url)}
-        />
+  const paneHeaderNode = (
+    <View
+      style={{
+        paddingHorizontal: 12,
+        paddingTop: 10,
+        paddingBottom: 8,
+        gap: 8,
+        borderBottomWidth: 1,
+        borderBottomColor: hairline(theme),
+        backgroundColor: theme.colors.surface0,
+      }}
+    >
+      {/* Row 1: borderless inline tabs + quiet action icons + circular account avatar */}
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
+        {(
+          [
+            ["pulls", "PR"],
+            ["issues", "Issue"],
+            ["projects", "看板"],
+          ] as const
+        ).map(([id, label]) => {
+          const active = pageKind === id;
+          return (
+            <Pressable
+              key={id}
+              accessibilityRole="tab"
+              accessibilityState={{ selected: active }}
+              onPress={() => {
+                persistView({ page: id });
+                setPageNum(1);
+                setSelectedTask(null);
+                setDetailExpanded(false);
+                if (id === "issues") setSearchText(parseQuery(issueQuery, "issues").text);
+                else if (id === "pulls") setSearchText(parseQuery(pullQuery, "pulls").text);
+              }}
+              style={(state) => ({
+                paddingHorizontal: 10,
+                paddingVertical: 5,
+                borderRadius: RADIUS.pill,
+                backgroundColor: active
+                  ? theme.colors.surface2
+                  : state.pressed
+                    ? pressedFill(theme)
+                    : isHovered(state)
+                      ? hoverFill(theme)
+                      : "transparent",
+              })}
+            >
+              <Text
+                style={{
+                  color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                  fontSize: fs.sm,
+                  fontWeight: active ? "500" : "400",
+                }}
+              >
+                {label}
+              </Text>
+            </Pressable>
+          );
+        })}
 
         <View style={{ flex: 1 }} />
 
-        <ActionButton
-          theme={theme}
-          icon="Settings"
-          variant="ghost"
-          size="sm"
-          accessibilityLabel="账号与设置"
-          onPress={() => setAccountMenuOpen(true)}
-        />
         <ActionButton
           theme={theme}
           icon="RefreshCw"
@@ -770,386 +920,590 @@ export function GiteaApp({
         <ActionButton
           theme={theme}
           icon="Plus"
-          label="新建"
-          variant="primary"
+          variant="ghost"
           size="sm"
+          accessibilityLabel="新建 Issue"
           onPress={() => setNewIssueOpen(true)}
         />
-      </View>
-
-      {/* Toolbar Band */}
-      <View
-        style={{
-          flexDirection: layout.compact ? "column" : "row",
-          alignItems: layout.compact ? "stretch" : "center",
-          gap: 10,
-          paddingHorizontal: layout.compact ? 12 : 18,
-          paddingVertical: 10,
-          borderBottomWidth: 1,
-          borderBottomColor: theme.colors.border,
-          backgroundColor: theme.colors.surface0,
-        }}
-      >
-        <ScrollView horizontal style={{ flexGrow: 0 }} contentContainerStyle={{ gap: 6 }}>
-          {(
-            [
-              ["pulls", "Pull requests", "GitPullRequest"],
-              ["issues", "Issues", "CircleDot"],
-              ["projects", "Projects", "ListChecks"],
-            ] as const
-          ).map(([id, label, icon]) => {
-            const active = pageKind === id;
-            return (
-              <Pressable
-                key={id}
-                accessibilityRole="tab"
-                accessibilityState={{ selected: active }}
-                onPress={() => {
-                  persistView({ page: id });
-                  setPageNum(1);
-                  if (id === "issues") setSearchDraft(issueQuery);
-                  else if (id === "pulls") setSearchDraft(pullQuery);
-                }}
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 6,
-                  paddingHorizontal: 10,
-                  paddingVertical: 6,
-                  borderRadius: 7,
-                  backgroundColor: active ? theme.colors.surface2 : "transparent",
-                }}
-              >
-                <Icon
-                  name={icon}
-                  size={14}
-                  color={active ? theme.colors.foreground : theme.colors.foregroundMuted}
-                />
-                <Text
-                  style={{
-                    color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                    fontSize: fs.sm,
-                    fontWeight: active ? "600" : "400",
-                  }}
-                >
-                  {label}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </ScrollView>
-
-        {pageKind !== "projects" ? (
-          <View style={{ flex: layout.compact ? undefined : 1, flexDirection: "row", alignItems: "center", gap: 8, justifyContent: "flex-end" }}>
-            <ActionButton
-              theme={theme}
-              icon="ListFilter"
-              label={activeBadges.length > 0 ? `筛选 (${activeBadges.length})` : "筛选条件"}
-              size="sm"
-              onPress={() => setFilterOpen(true)}
-            />
-            <View
-              style={{
-                flex: 1,
-                maxWidth: layout.compact ? undefined : 340,
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 6,
-                backgroundColor: theme.colors.surface2,
-                borderWidth: 1,
-                borderColor: theme.colors.border,
-                borderRadius: 7,
-                paddingHorizontal: 8,
-                minHeight: 30,
-              }}
-            >
-              <Icon name="Search" size={14} color={theme.colors.foregroundMuted} />
-              <TextInput
-                ref={searchRef}
-                value={searchDraft}
-                onChangeText={setSearchDraft}
-                placeholder="is:pr is:open 搜索…"
-                placeholderTextColor={theme.colors.foregroundMuted}
-                autoCapitalize="none"
-                autoCorrect={false}
-                returnKeyType="search"
-                onSubmitEditing={() => setQueryString(searchDraft.trim())}
-                style={{
-                  flex: 1,
-                  color: theme.colors.foreground,
-                  fontSize: fs.sm,
-                  paddingVertical: 4,
-                }}
-              />
-              {searchDraft ? (
-                <Pressable
-                  accessibilityLabel="清除搜索"
-                  onPress={() => setQueryString(formatQuery({ ...blank(activeKind), state: "open" }))}
-                >
-                  <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
-                </Pressable>
-              ) : null}
-            </View>
-          </View>
-        ) : null}
-      </View>
-
-      {/* Active Filter Pills */}
-      {activeBadges.length > 0 ? (
-        <ScrollView
-          horizontal
-          style={{
-            flexGrow: 0,
-            borderBottomWidth: 1,
-            borderBottomColor: theme.colors.border,
-            backgroundColor: theme.colors.surface0,
-          }}
-          contentContainerStyle={{
-            paddingHorizontal: layout.compact ? 12 : 18,
-            paddingVertical: 8,
-            gap: 6,
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`账号：${account.login}`}
+          onPress={() => setAccountMenuOpen(true)}
+          style={(state) => ({
+            width: 24,
+            height: 24,
+            borderRadius: 12,
+            marginLeft: 2,
             alignItems: "center",
+            justifyContent: "center",
+            backgroundColor: theme.colors.surface2,
+            borderWidth: 1,
+            borderColor: hairline(theme),
+            opacity: state.pressed ? 0.72 : isHovered(state) ? 0.88 : 1,
+          })}
+        >
+          <Text style={{ color: theme.colors.foreground, fontSize: 10, fontWeight: "500" }}>
+            {(account.login || "?").slice(0, 1).toUpperCase()}
+          </Text>
+        </Pressable>
+      </View>
+
+      {/* Row 2: Integrated search field (hidden on Kanban tab) */}
+      {pageKind !== "projects" ? (
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 6,
+            backgroundColor: theme.colors.surface1,
+            borderWidth: 1,
+            borderColor: hairline(theme),
+            borderRadius: RADIUS.sm,
+            paddingHorizontal: 9,
+            minHeight: 32,
           }}
         >
-          {activeBadges.map((badge) => (
+          <Icon name="Search" size={13} color={theme.colors.foregroundMuted} />
+          <TextInput
+            ref={searchRef}
+            value={searchText}
+            onChangeText={setSearchText}
+            placeholder="搜索标题、编号或关键词…"
+            placeholderTextColor={theme.colors.foregroundMuted}
+            autoCapitalize="none"
+            autoCorrect={false}
+            returnKeyType="search"
+            onSubmitEditing={() =>
+              setQueryString(formatQuery({ ...parsedFilters, text: searchText.trim() }))
+            }
+            style={{
+              flex: 1,
+              color: theme.colors.foreground,
+              fontSize: fs.sm,
+              paddingVertical: 4,
+              minWidth: 0,
+            }}
+          />
+          {searchText ? (
             <Pressable
-              key={badge.label}
               accessibilityRole="button"
-              accessibilityLabel={`移除 ${badge.label}`}
-              onPress={() => applyFilterPatch(badge.drop)}
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 5,
-                paddingHorizontal: 9,
-                paddingVertical: 4,
-                borderRadius: 999,
-                backgroundColor: theme.colors.surface2,
-                borderWidth: 1,
-                borderColor: theme.colors.border,
+              accessibilityLabel="清除搜索"
+              onPress={() => {
+                setSearchText("");
+                setQueryString(formatQuery({ ...parsedFilters, text: "" }));
               }}
+              hitSlop={4}
             >
-              <Text style={{ color: theme.colors.foreground, fontSize: fs.sm - 1 }}>{badge.label}</Text>
-              <Icon name="X" size={11} color={theme.colors.foregroundMuted} />
+              <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
             </Pressable>
-          ))}
-          <ActionButton
-            theme={theme}
-            label="清除全部"
-            variant="ghost"
-            size="sm"
-            onPress={() => setQueryString(formatQuery({ ...blank(activeKind), state: "open" }))}
-          />
-        </ScrollView>
-      ) : null}
-
-      {/* Content */}
-      <ScrollView
-        style={{ flex: 1 }}
-        contentContainerStyle={{
-          padding: layout.compact ? 12 : 18,
-          gap: 10,
-          flexGrow: pageKind === "projects" ? 1 : undefined,
-        }}
-      >
-        {pageKind === "projects" ? (
-          <BoardsView
-            theme={theme}
-            host={host}
-            repo={effectiveRepo}
-            selectedBoardId={boardId}
-            onSelectBoard={(id) => persistView({ boardId: id })}
-            onOpenTask={(task) => setSelectedTask({ task, tab: "talk" })}
-          />
-        ) : (
-          <>
-            {taskPage?.partial ? (
-              <WarningBanner
-                theme={theme}
-                message="Gitea 不支持这个筛选组合，因此只检查了最前面的 500 项。请选择 repo 或缩小范围。"
+          ) : !isNarrow && typeof Shortcut === "function" ? (
+            <Shortcut action="search.focus" />
+          ) : null}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="筛选条件"
+            onPress={() => setFilterOpen(true)}
+            hitSlop={4}
+            style={(state) => ({
+              width: 24,
+              height: 24,
+              borderRadius: 6,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: state.pressed
+                ? pressedFill(theme)
+                : isHovered(state)
+                  ? hoverFill(theme)
+                  : "transparent",
+            })}
+          >
+            <Icon
+              name="ListFilter"
+              size={13}
+              color={
+                extraBadges.length > 0 ? theme.colors.foreground : theme.colors.foregroundMuted
+              }
+            />
+            {extraBadges.length > 0 ? (
+              <View
+                style={{
+                  position: "absolute",
+                  top: 3,
+                  right: 3,
+                  width: 6,
+                  height: 6,
+                  borderRadius: 3,
+                  backgroundColor: theme.colors.accent,
+                }}
               />
             ) : null}
+          </Pressable>
+        </View>
+      ) : null}
 
-            {tasksQuery.isLoading ? (
-              <SkeletonList theme={theme} rows={8} />
-            ) : tasksQuery.isError ? (
-              <ErrorBanner
-                theme={theme}
-                message={errorText(tasksQuery.error)}
-                onRetry={() => void tasksQuery.refetch()}
-              />
-            ) : !taskPage || taskPage.items.length === 0 ? (
-              <EmptyState
-                theme={theme}
-                icon="Inbox"
-                title={pageKind === "pulls" ? "没有匹配的 PR" : "没有匹配的 Issue"}
-                description="请调整筛选条件或搜索内容。"
-              />
-            ) : layout.compact ? (
-              <View style={{ gap: 8 }}>
-                {taskPage.items.map((task) => (
-                  <TaskRow
-                    key={keyOf(task)}
-                    theme={theme}
-                    host={host}
-                    compact
-                    task={task}
-                    showRepo={!effectiveRepo}
-                    onOpen={(tab = "talk") => setSelectedTask({ task, tab })}
-                    onStart={() => setStartTask(task)}
-                    onMore={() => setMoreTask(task)}
-                    onMerge={(facts) => setMergeTarget({ task, facts })}
-                  />
-                ))}
-              </View>
-            ) : (
-              <View
-                style={{
-                  borderRadius: 10,
-                  borderWidth: 1,
-                  borderColor: theme.colors.border,
-                  backgroundColor: theme.colors.surface1,
-                  overflow: "hidden",
-                }}
-              >
-                <View
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 10,
-                    paddingHorizontal: 12,
-                    paddingVertical: 8,
-                    borderBottomWidth: 1,
-                    borderBottomColor: theme.colors.border,
-                    backgroundColor: theme.colors.surface2,
-                  }}
+      {/* Row 3: Borderless scope & quick-filter strip */}
+      <ScrollView
+        horizontal
+        style={{ flexGrow: 0 }}
+        contentContainerStyle={{ gap: 4, alignItems: "center" }}
+      >
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`选择仓库，当前：${repoLabel}`}
+          onPress={() => setRepoPickerOpen(true)}
+          style={(state) => ({
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 5,
+            paddingHorizontal: 7,
+            paddingVertical: 4,
+            borderRadius: 6,
+            backgroundColor: state.pressed
+              ? pressedFill(theme)
+              : isHovered(state)
+                ? hoverFill(theme)
+                : "transparent",
+            maxWidth: 180,
+          })}
+        >
+          <Icon name="FolderGit2" size={13} color={theme.colors.foregroundMuted} />
+          {isUsingAutoRepo ? (
+            <View
+              style={{
+                width: 6,
+                height: 6,
+                borderRadius: 3,
+                backgroundColor: theme.colors.statusSuccess,
+              }}
+            />
+          ) : null}
+          <Text
+            numberOfLines={1}
+            ellipsizeMode="middle"
+            style={{
+              color: theme.colors.foreground,
+              fontSize: fs.sm - 1,
+              fontWeight: "500",
+              flexShrink: 1,
+            }}
+          >
+            {repoLabel}
+          </Text>
+          <Icon name="ChevronDown" size={11} color={theme.colors.foregroundMuted} />
+        </Pressable>
+
+        {pageKind === "projects" ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="在浏览器中打开仓库"
+            onPress={() =>
+              void openExternalUrl(
+                effectiveRepo ? `${account.url}/${effectiveRepo}` : account.url,
+              )
+            }
+            style={(state) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              paddingHorizontal: 7,
+              paddingVertical: 4,
+              borderRadius: 6,
+              backgroundColor: state.pressed
+                ? pressedFill(theme)
+                : isHovered(state)
+                  ? hoverFill(theme)
+                  : "transparent",
+            })}
+          >
+            <Icon name="ExternalLink" size={12} color={theme.colors.foregroundMuted} />
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm - 1 }}>
+              在浏览器打开
+            </Text>
+          </Pressable>
+        ) : (
+          <>
+            <View
+              style={{
+                width: 1,
+                height: 12,
+                backgroundColor: hairline(theme),
+                marginHorizontal: 2,
+              }}
+            />
+            {presets.map((preset) => {
+              const active = isPresetActive(parsedFilters, preset);
+              return (
+                <Pressable
+                  key={preset.id}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
+                  onPress={() => applyFilterPatch(preset.patch)}
+                  style={(state) => ({
+                    paddingHorizontal: 9,
+                    paddingVertical: 3.5,
+                    borderRadius: RADIUS.pill,
+                    backgroundColor: active
+                      ? theme.colors.surface2
+                      : state.pressed
+                        ? pressedFill(theme)
+                        : isHovered(state)
+                          ? hoverFill(theme)
+                          : "transparent",
+                  })}
                 >
-                  <Text style={{ width: 68, color: theme.colors.foregroundMuted, fontSize: fs.sm, fontWeight: "600" }}>
-                    ID
+                  <Text
+                    style={{
+                      color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                      fontSize: fs.sm - 1,
+                      fontWeight: active ? "500" : "400",
+                    }}
+                  >
+                    {preset.label}
                   </Text>
-                  <Text style={{ flex: 1, color: theme.colors.foregroundMuted, fontSize: fs.sm, fontWeight: "600" }}>
-                    标题 / 上下文
-                  </Text>
-                  {pageKind === "pulls" ? (
-                    <>
-                      <Text style={{ width: 136, color: theme.colors.foregroundMuted, fontSize: fs.sm, fontWeight: "600" }}>
-                        Reviewers
-                      </Text>
-                      <Text style={{ width: 104, color: theme.colors.foregroundMuted, fontSize: fs.sm, fontWeight: "600" }}>
-                        Checks
-                      </Text>
-                      <Text style={{ width: 108, color: theme.colors.foregroundMuted, fontSize: fs.sm, fontWeight: "600" }}>
-                        Merge
-                      </Text>
-                    </>
-                  ) : (
-                    <>
-                      <Text style={{ width: 110, color: theme.colors.foregroundMuted, fontSize: fs.sm, fontWeight: "600" }}>
-                        Assignees
-                      </Text>
-                      <Text style={{ width: 88, color: theme.colors.foregroundMuted, fontSize: fs.sm, fontWeight: "600" }}>
-                        状态
-                      </Text>
-                    </>
-                  )}
-                  <Text style={{ width: 72, color: theme.colors.foregroundMuted, fontSize: fs.sm, fontWeight: "600" }}>
-                    已更新
-                  </Text>
-                  <View style={{ width: 92 }} />
-                </View>
+                </Pressable>
+              );
+            })}
 
-                {taskPage.items.map((task) => (
-                  <TaskRow
-                    key={keyOf(task)}
-                    theme={theme}
-                    host={host}
-                    compact={false}
-                    task={task}
-                    showRepo={!effectiveRepo}
-                    onOpen={(tab = "talk") => setSelectedTask({ task, tab })}
-                    onStart={() => setStartTask(task)}
-                    onMore={() => setMoreTask(task)}
-                    onMerge={(facts) => setMergeTarget({ task, facts })}
-                  />
-                ))}
-              </View>
-            )}
-
-            {/* Pagination */}
-            {taskPage && taskPage.items.length > 0 ? (
-              <View
-                style={{
+            {extraBadges.map((badge) => (
+              <Pressable
+                key={badge.label}
+                accessibilityRole="button"
+                accessibilityLabel={`移除 ${badge.label}`}
+                onPress={() => applyFilterPatch(badge.drop)}
+                style={(state) => ({
                   flexDirection: "row",
-                  flexWrap: "wrap",
                   alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 8,
-                  paddingTop: 6,
-                }}
+                  gap: 3,
+                  paddingHorizontal: 7,
+                  paddingVertical: 3,
+                  borderRadius: 6,
+                  backgroundColor: theme.colors.surface2,
+                  opacity: state.pressed ? 0.72 : isHovered(state) ? 0.88 : 1,
+                })}
               >
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>
-                  共 {taskPage.total} 项
+                <Text style={{ color: theme.colors.foreground, fontSize: fs.sm - 1 }}>
+                  {badge.label}
                 </Text>
-                {totalPages > 1 ? (
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-                    <ActionButton
-                      theme={theme}
-                      icon="ChevronLeft"
-                      label={layout.compact ? undefined : "上一页"}
-                      variant="ghost"
-                      size="sm"
-                      disabled={pageNum <= 1}
-                      onPress={() => setPageNum((p) => Math.max(1, p - 1))}
-                    />
-                    {pageNumbers(pageNum, totalPages).map((entry, idx) =>
-                      entry === null ? (
-                        <Text
-                          key={`gap-${idx}`}
-                          style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm, paddingHorizontal: 4 }}
-                        >
-                          …
-                        </Text>
-                      ) : (
-                        <ActionButton
-                          key={entry}
-                          theme={theme}
-                          label={String(entry)}
-                          variant={entry === pageNum ? "primary" : "ghost"}
-                          size="sm"
-                          onPress={() => setPageNum(entry)}
-                        />
-                      ),
-                    )}
-                    <ActionButton
-                      theme={theme}
-                      label={layout.compact ? undefined : "下一页"}
-                      afterIcon="ChevronRight"
-                      variant="ghost"
-                      size="sm"
-                      disabled={pageNum >= totalPages}
-                      onPress={() => setPageNum((p) => Math.min(totalPages, p + 1))}
-                    />
-                  </View>
-                ) : null}
-              </View>
+                <Icon name="X" size={10} color={theme.colors.foregroundMuted} />
+              </Pressable>
+            ))}
+
+            {extraBadges.length > 0 ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => {
+                  setSearchText("");
+                  setQueryString(formatQuery({ ...blank(activeKind), state: "open" }));
+                }}
+                style={(state) => ({
+                  paddingHorizontal: 6,
+                  paddingVertical: 3,
+                  borderRadius: 6,
+                  backgroundColor: isHovered(state) ? hoverFill(theme) : "transparent",
+                })}
+              >
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm - 1 }}>
+                  重置
+                </Text>
+              </Pressable>
             ) : null}
           </>
         )}
       </ScrollView>
+    </View>
+  );
+
+  const listItemsNode = (
+    <>
+      {taskPage?.partial ? (
+        <WarningBanner
+          theme={theme}
+          message="Gitea 不支持这个筛选组合，只检查了前 500 项。请选择具体仓库缩小范围。"
+        />
+      ) : null}
+
+      {tasksQuery.isLoading ? (
+        <SkeletonList theme={theme} rows={isSplit ? 7 : 8} />
+      ) : tasksQuery.isError ? (
+        <ErrorBanner
+          theme={theme}
+          message={errorText(tasksQuery.error)}
+          onRetry={() => void tasksQuery.refetch()}
+        />
+      ) : !taskPage || taskPage.items.length === 0 ? (
+        <EmptyState
+          theme={theme}
+          icon="Inbox"
+          title={pageKind === "pulls" ? "没有匹配的 PR" : "没有匹配的 Issue"}
+          description="试试切换筛选条件或调整搜索关键词。"
+        />
+      ) : (
+        <View style={{ gap: 2 }}>
+          {taskPage.items.map((task) => {
+            const k = keyOf(task);
+            const isSelected = Boolean(selectedTask && keyOf(selectedTask.task) === k);
+            return (
+              <TaskFeedItem
+                key={k}
+                theme={theme}
+                host={host}
+                navigation={navigation}
+                task={task}
+                showRepo={!effectiveRepo}
+                isSplit={isSplit}
+                isNarrow={isNarrow}
+                selected={isSelected}
+                linkedWorkspaceId={findLinkedWorkspace(task)}
+                findLinkedWorkspace={findLinkedWorkspace}
+                onOpen={(tab = "talk") => setSelectedTask({ task, tab })}
+                onStart={(facts) => setStartTarget({ task, facts })}
+              />
+            );
+          })}
+        </View>
+      )}
+    </>
+  );
+
+  const paginationNode =
+    taskPage && taskPage.items.length > 0 ? (
+      <View
+        style={{
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          paddingVertical: 8,
+          paddingHorizontal: isSplit ? 12 : 4,
+          borderTopWidth: isSplit ? 1 : 0,
+          borderTopColor: isSplit ? hairline(theme) : "transparent",
+        }}
+      >
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm - 1 }}>
+          共 {taskPage.total} 项
+          {totalPages > 1 ? ` · ${pageNum}/${totalPages}` : ""}
+        </Text>
+        {totalPages > 1 ? (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
+            <ActionButton
+              theme={theme}
+              icon="ChevronLeft"
+              variant="ghost"
+              size="sm"
+              accessibilityLabel="上一页"
+              disabled={pageNum <= 1}
+              onPress={() => setPageNum((p) => Math.max(1, p - 1))}
+            />
+            {isSplit
+              ? null
+              : pageNumbers(pageNum, totalPages).map((entry, idx) =>
+                  entry === null ? (
+                    <Text
+                      key={`gap-${idx}`}
+                      style={{
+                        color: theme.colors.foregroundMuted,
+                        fontSize: fs.sm - 1,
+                        paddingHorizontal: 3,
+                      }}
+                    >
+                      …
+                    </Text>
+                  ) : (
+                    <ActionButton
+                      key={entry}
+                      theme={theme}
+                      label={String(entry)}
+                      variant={entry === pageNum ? "outline" : "ghost"}
+                      size="sm"
+                      onPress={() => setPageNum(entry)}
+                    />
+                  ),
+                )}
+            <ActionButton
+              theme={theme}
+              icon="ChevronRight"
+              variant="ghost"
+              size="sm"
+              accessibilityLabel="下一页"
+              disabled={pageNum >= totalPages}
+              onPress={() => setPageNum((p) => Math.min(totalPages, p + 1))}
+            />
+          </View>
+        ) : null}
+      </View>
+    ) : null;
+
+  return (
+    <View
+      style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
+      onLayout={(e) => {
+        const w = e.nativeEvent.layout.width;
+        if (Math.abs(w - containerWidth) > 2) setContainerWidth(w);
+      }}
+    >
+      {isSplit ? (
+        <View style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
+          {/* Left Pane: fixed 360px per Paseo docs/design.md */}
+          <View
+            style={{
+              width: 360,
+              borderRightWidth: 1,
+              borderRightColor: hairline(theme),
+              backgroundColor: theme.colors.surface0,
+              minHeight: 0,
+            }}
+          >
+            {paneHeaderNode}
+            {workspaceId ? (
+              <CurrentWorkspaceLinkBanner
+                theme={theme}
+                workspaceId={workspaceId}
+                onOpen={(link) => {
+                  void fetchTaskDetail({
+                    kind: link.kind,
+                    repo: link.repo,
+                    number: link.number,
+                  })
+                    .then(unwrapResult)
+                    .then((detail) => setSelectedTask({ task: detail.task, tab: "talk" }))
+                    .catch((err) => toast.error(errorText(err)));
+                }}
+              />
+            ) : null}
+            <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 6 }}>
+              {listItemsNode}
+            </ScrollView>
+            {paginationNode}
+          </View>
+
+          {/* Right Pane: starts cleanly from y=0 */}
+          <View style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
+            {selectedTask ? (
+              <DetailView
+                key={keyOf(selectedTask.task)}
+                theme={theme}
+                host={host}
+                layout={layout}
+                navigation={navigation}
+                initialTask={selectedTask.task}
+                initialTab={selectedTask.tab}
+                embedded
+                expanded={false}
+                onToggleExpand={() => setDetailExpanded(true)}
+                linkedWorkspaceId={findLinkedWorkspace(selectedTask.task)}
+                findLinkedWorkspace={findLinkedWorkspace}
+                currentWorkspaceId={workspaceId ?? null}
+                onBack={() => setSelectedTask(null)}
+                onChanged={() => {
+                  void queryClient.invalidateQueries({ queryKey: ["gitea", host.id, "pullFacts"] });
+                  void queryClient.invalidateQueries({ queryKey: ["gitea", host.id, "tasks"] });
+                  void queryClient.invalidateQueries({ queryKey: ["gitea-paseo-ws", host.id] });
+                }}
+              />
+            ) : (
+              <EmptyState
+                theme={theme}
+                icon={pageKind === "pulls" ? "GitPullRequest" : "CircleDot"}
+                title={pageKind === "pulls" ? "选择一条 PR 查看详情" : "选择一条 Issue 查看详情"}
+                description="点击左侧列表预览对话、Checks 与评审状态，或直接交给 Agent 处理。"
+              />
+            )}
+          </View>
+        </View>
+      ) : (
+        <View style={{ flex: 1 }}>
+          {paneHeaderNode}
+          {pageKind === "projects" ? (
+            <ScrollView
+              style={{ flex: 1 }}
+              contentContainerStyle={{
+                padding: isNarrow ? 12 : 18,
+                gap: 12,
+                flexGrow: 1,
+              }}
+            >
+              <BoardsView
+                theme={theme}
+                host={host}
+                repo={effectiveRepo}
+                selectedBoardId={boardId}
+                onSelectBoard={(id) => persistView({ boardId: id })}
+                onOpenTask={(task) => setSelectedTask({ task, tab: "talk" })}
+                onStartTask={(task) => setStartTarget({ task, facts: null })}
+              />
+            </ScrollView>
+          ) : (
+            <ScrollView
+              style={{ flex: 1 }}
+              contentContainerStyle={{
+                paddingHorizontal: isNarrow ? 6 : 16,
+                paddingVertical: 10,
+                alignItems: "center",
+              }}
+            >
+              <View style={{ width: "100%", maxWidth: 820, gap: 6 }}>
+                {workspaceId ? (
+                  <View style={{ marginHorizontal: -8, marginTop: -8, marginBottom: 4 }}>
+                    <CurrentWorkspaceLinkBanner
+                      theme={theme}
+                      workspaceId={workspaceId}
+                      onOpen={(link) => {
+                        void fetchTaskDetail({
+                          kind: link.kind,
+                          repo: link.repo,
+                          number: link.number,
+                        })
+                          .then(unwrapResult)
+                          .then((detail) => setSelectedTask({ task: detail.task, tab: "talk" }))
+                          .catch((err) => toast.error(errorText(err)));
+                      }}
+                    />
+                  </View>
+                ) : null}
+                {workspaceBranch && !effectiveRepo ? (
+                  <Text
+                    style={{
+                      color: theme.colors.foregroundMuted,
+                      fontSize: fs.sm - 1,
+                      paddingHorizontal: 10,
+                    }}
+                  >
+                    当前分支：{workspaceBranch}
+                  </Text>
+                ) : null}
+                {listItemsNode}
+                {paginationNode}
+              </View>
+            </ScrollView>
+          )}
+        </View>
+      )}
 
       {/* Modals */}
       <SearchablePickerModal
         theme={theme}
-        title="选择 repo"
+        title="选择仓库"
         modalIcon="FolderGit2"
         itemIcon="FolderGit2"
         open={repoPickerOpen}
         onOpenChange={setRepoPickerOpen}
-        options={[{ value: "", label: "全部 repo" }, ...repos.map((name) => ({ value: name, label: name }))]}
+        options={[
+          { value: "", label: "全部仓库", hint: "跨全部有权限的仓库浏览" },
+          ...repos.map((name) => ({
+            value: name,
+            label: shortRepoName(name),
+            hint: name,
+            badge: autoDetectedRepo === name ? "当前工作区" : undefined,
+            badgeTone: autoDetectedRepo === name ? ("good" as const) : undefined,
+          })),
+        ]}
         selected={[effectiveRepo ?? ""]}
-        placeholder="搜索 repo"
+        placeholder="搜索仓库名"
         onConfirm={([picked]) => {
           const next = picked || null;
+          setSelectedTask(null);
+          setDetailExpanded(false);
           if (workspaceCwd) {
             setPanelRepoOverride(next);
           } else {
@@ -1167,7 +1521,10 @@ export function GiteaApp({
         kind={activeKind}
         repo={effectiveRepo}
         query={activeQueryString}
-        onApply={setQueryString}
+        onApply={(nextQuery) => {
+          setQueryString(nextQuery);
+          setSearchText(parseQuery(nextQuery, activeKind).text);
+        }}
       />
 
       <NewIssueModal
@@ -1184,21 +1541,52 @@ export function GiteaApp({
 
       <Modal title="账号与外观" open={accountMenuOpen} onOpenChange={setAccountMenuOpen}>
         <Modal.Content style={{ backgroundColor: theme.colors.surface1 }}>
-          <View style={{ gap: 4 }}>
-            <Text style={{ color: theme.colors.foreground, fontSize: fs.base, fontWeight: "600" }}>
-              {account.login}
-            </Text>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>
-              {account.url}
-            </Text>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>
-              {account.source === "tea" ? "自动识别自 tea CLI" : "自动识别自环境变量"}
-            </Text>
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 12,
+              padding: 12,
+              borderRadius: RADIUS.md,
+              backgroundColor: theme.colors.surface2,
+              borderWidth: 1,
+              borderColor: hairline(theme),
+            }}
+          >
+            <View
+              style={{
+                width: 36,
+                height: 36,
+                borderRadius: 18,
+                backgroundColor: accentColors.bg,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <Text style={{ color: accentColors.fg, fontSize: fs.base, fontWeight: "500" }}>
+                {(account.login || "?").slice(0, 1).toUpperCase()}
+              </Text>
+            </View>
+            <View style={{ flex: 1, gap: 2 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                <Text style={{ color: theme.colors.foreground, fontSize: fs.base, fontWeight: "500" }}>
+                  {account.login}
+                </Text>
+                <StatusPill
+                  theme={theme}
+                  tone="good"
+                  label={account.source === "tea" ? "tea CLI" : "环境变量"}
+                />
+              </View>
+              <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>
+                {account.url}
+              </Text>
+            </View>
           </View>
 
           {logins.length > 1 ? (
             <View style={{ gap: 6 }}>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm, fontWeight: "600" }}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm, fontWeight: "500" }}>
                 切换已检测到的登录
               </Text>
               {logins.map((entry) => {
@@ -1209,96 +1597,60 @@ export function GiteaApp({
                     theme={theme}
                     icon={active ? "Check" : "Server"}
                     label={`${entry.login || entry.name} @ ${entry.url}`}
-                    variant={active ? "primary" : "outline"}
+                    variant={active ? "tinted" : "outline"}
                     onPress={() => {
                       setAccountMenuOpen(false);
                       void handleSelectLogin(entry.name);
                     }}
+                    style={{ justifyContent: "flex-start" }}
                   />
                 );
               })}
             </View>
           ) : null}
 
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>
-            外观主题可在 Paseo 的 Settings → Appearance 中切换“Gitea Light”或“Gitea Dark”。
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm, lineHeight: fs.sm * 1.5 }}>
+            外观主题可在 Paseo 的 Settings → Appearance 中切换 “Gitea Light” 或 “Gitea Dark”。
           </Text>
-          <ActionButton
-            theme={theme}
-            icon="ExternalLink"
-            label="在浏览器打开 Gitea"
-            onPress={() => {
-              setAccountMenuOpen(false);
-              void openExternalUrl(account.url);
-            }}
-          />
-          <ActionButton
-            theme={theme}
-            icon="RefreshCw"
-            label="重新检测登录"
-            onPress={() => {
-              setAccountMenuOpen(false);
-              void queryClient.invalidateQueries({ queryKey: ["gitea", host.id] });
-            }}
-          />
-        </Modal.Content>
-      </Modal>
-
-      {moreTask ? (
-        <Modal title={keyOf(moreTask)} open={true} onOpenChange={(next) => !next && setMoreTask(null)}>
-          <Modal.Content style={{ backgroundColor: theme.colors.surface1 }}>
-            <Text style={{ color: theme.colors.foreground, fontSize: fs.base, fontWeight: "600" }}>
-              {moreTask.title}
-            </Text>
+          <View style={{ flexDirection: "row", gap: 8 }}>
             <ActionButton
               theme={theme}
               icon="ExternalLink"
-              label="在浏览器中打开"
+              label="打开 Gitea"
               onPress={() => {
-                const url = moreTask.url;
-                setMoreTask(null);
-                void openExternalUrl(url);
+                setAccountMenuOpen(false);
+                void openExternalUrl(account.url);
               }}
+              style={{ flex: 1 }}
             />
             <ActionButton
               theme={theme}
-              icon="Copy"
-              label="复制链接"
-              onPress={async () => {
-                const url = moreTask.url;
-                setMoreTask(null);
-                try {
-                  await copyText(url);
-                  toast.show("已复制链接", { variant: "success" });
-                } catch {
-                  toast.error(`无法复制。网址：${url}`);
-                }
+              icon="RefreshCw"
+              label="重新检测"
+              onPress={() => {
+                setAccountMenuOpen(false);
+                void queryClient.invalidateQueries({ queryKey: ["gitea", host.id] });
               }}
+              style={{ flex: 1 }}
             />
-          </Modal.Content>
-        </Modal>
-      ) : null}
+          </View>
+        </Modal.Content>
+      </Modal>
 
-      {startTask ? (
+      {startTarget ? (
         <StartAgentModal
           theme={theme}
           host={host}
           navigation={navigation}
           open={true}
-          onOpenChange={(next) => !next && setStartTask(null)}
-          task={startTask}
-        />
-      ) : null}
-
-      {mergeTarget ? (
-        <MergeModal
-          theme={theme}
-          host={host}
-          open={true}
-          onOpenChange={(next) => !next && setMergeTarget(null)}
-          task={mergeTarget.task}
-          facts={mergeTarget.facts}
-          onMerged={() => void refreshAll()}
+          onOpenChange={(next) => !next && setStartTarget(null)}
+          task={startTarget.task}
+          facts={startTarget.facts}
+          currentWorkspaceId={workspaceId ?? null}
+          linkedWorkspaceId={findLinkedWorkspace(startTarget.task, startTarget.facts?.head)}
+          onLaunched={() => {
+            void queryClient.invalidateQueries({ queryKey: ["gitea-paseo-ws", host.id] });
+          }}
         />
       ) : null}
     </View>
