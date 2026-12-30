@@ -1,4 +1,5 @@
 // What the task page reads from and writes to Gitea.
+import { isLookupBranch } from "../shared/helpers.ts";
 import { call, itemPath, readJson, repoPath, type Params, type Server, type Transport } from "./gitea.ts";
 import type {
   Board,
@@ -56,6 +57,32 @@ type RawPull = {
   deletions?: number;
   changed_files?: number;
   requested_reviewers?: RawUser[] | null;
+};
+export type RawPullListItem = {
+  number: number;
+  title: string;
+  state: string;
+  draft?: boolean;
+  merged?: boolean;
+  merged_at?: string | null;
+  html_url: string;
+  user?: RawUser | null;
+  labels?: Label[] | null;
+  assignees?: RawUser[] | null;
+  comments?: number;
+  created_at?: string;
+  updated_at?: string;
+  head?: {
+    label?: string;
+    ref?: string;
+    sha?: string;
+    repo?: { full_name?: string } | null;
+  } | null;
+  base?: {
+    label?: string;
+    ref?: string;
+    repo?: { full_name?: string } | null;
+  } | null;
 };
 type RawReview = {
   id: number;
@@ -122,6 +149,63 @@ const toTask = (raw: RawTask, repo: string | null): Task => ({
   updatedAt: Date.parse(raw.updated_at),
   url: raw.html_url,
 });
+
+function pullItemToTask(raw: RawPullListItem, repo: string): Task {
+  const parsedUpdated = Date.parse(raw.updated_at ?? raw.created_at ?? "");
+  return {
+    repo: raw.base?.repo?.full_name || repo,
+    number: raw.number,
+    title: raw.title,
+    state: raw.state,
+    draft: raw.draft === true,
+    merged: raw.merged === true || Boolean(raw.merged_at),
+    author: toUser(raw.user),
+    labels: toLabels(raw.labels),
+    assignees: (raw.assignees ?? []).map(toUser),
+    comments: raw.comments ?? 0,
+    updatedAt: Number.isFinite(parsedUpdated) ? parsedUpdated : 0,
+    url: raw.html_url,
+  };
+}
+
+export function matchPullByBranch(
+  pulls: RawPullListItem[],
+  repo: string,
+  branch: string,
+): RawPullListItem | null {
+  const target = branch.trim();
+  if (!target) return null;
+  const repoLower = repo.toLowerCase();
+  const ownerLower = repo.split("/")[0]?.toLowerCase() ?? "";
+
+  const matches = pulls.filter((pr) => {
+    const head = pr.head;
+    if (!head) return false;
+    const headRepo = head.repo?.full_name;
+    if (headRepo && headRepo.toLowerCase() !== repoLower) return false;
+
+    const label = head.label ?? "";
+    const colonIdx = label.indexOf(":");
+    if (!headRepo && colonIdx > 0) {
+      const labelOwner = label.slice(0, colonIdx).toLowerCase();
+      if (labelOwner && labelOwner !== ownerLower) return false;
+    }
+
+    if (head.ref) return head.ref === target;
+    if (label) {
+      if (label === target) return true;
+      if (colonIdx > 0 && label.slice(colonIdx + 1) === target) return true;
+    }
+    return false;
+  });
+
+  return (
+    matches.find((pr) => pr.state === "open") ??
+    matches.find((pr) => pr.merged === true || Boolean(pr.merged_at)) ??
+    matches[0] ??
+    null
+  );
+}
 
 const CLIP_NOTICE = "…（内容过长，请在 Gitea 查看全文）";
 
@@ -241,7 +325,54 @@ export function createTasks(transport: Transport) {
     };
   }
 
+  async function listPulls(
+    server: Server,
+    repo: string,
+    state: "open" | "closed",
+    maxPages: number,
+  ): Promise<RawPullListItem[]> {
+    const path = `${repoPath(repo)}/pulls`;
+    const all: RawPullListItem[] = [];
+    for (let page = 1; page <= maxPages; page++) {
+      const { data, total } = await read<RawPullListItem[] | null>(server, path, {
+        state,
+        sort: "recentupdate",
+        limit: BATCH,
+        page,
+      });
+      const batch = data ?? [];
+      all.push(...batch);
+      if (
+        batch.length === 0 ||
+        (total !== null && all.length >= total) ||
+        (total === null && batch.length < BATCH)
+      ) {
+        break;
+      }
+    }
+    return all;
+  }
+
   return {
+    listPulls,
+
+    async findPullByBranch(
+      server: Server,
+      repo: string,
+      branch: string,
+      listState?: (state: "open" | "closed", maxPages: number) => Promise<RawPullListItem[]>,
+    ): Promise<Task | null> {
+      repoPath(repo);
+      if (!isLookupBranch(branch)) return null;
+      const fetchState = listState ?? ((s: "open" | "closed", m: number) => listPulls(server, repo, s, m));
+      const openPulls = await fetchState("open", 4);
+      const openHit = matchPullByBranch(openPulls, repo, branch);
+      if (openHit) return pullItemToTask(openHit, repo);
+      const closedPulls = await fetchState("closed", 2);
+      const closedHit = matchPullByBranch(closedPulls, repo, branch);
+      return closedHit ? pullItemToTask(closedHit, repo) : null;
+    },
+
     async list(server: Server, me: string, filters: Filters, page: number): Promise<TaskPage> {
       const login = (value: string | null) => (value === "@me" ? me : value);
       const { kind, repo } = filters;

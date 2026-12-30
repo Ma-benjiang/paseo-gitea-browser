@@ -328,3 +328,17 @@ export async function detectRepoFromCwd(
 
   return { repo: parsed.repo, loginName: matched.name };
 }
+
+export async function detectBranchFromCwd(cwd: string): Promise<string | null> {
+  if (!cwd.trim()) return null;
+  try {
+    const { stdout } = await execFileAsync("git", ["-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"], {
+      timeout: 3_000,
+    });
+    const branch = stdout.trim();
+    if (!branch || branch === "HEAD") return null;
+    return branch;
+  } catch {
+    return null;
+  }
+}

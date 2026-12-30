@@ -20,12 +20,13 @@ import {
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View, type TextInput as NativeTextInput } from "react-native";
-import { isPull, keyOf, toneOf } from "../shared/helpers";
+import { isLookupBranch, isPull, keyOf, TONE_TEXT, toneOf } from "../shared/helpers";
 import {
   accountRpc,
   detectRepoRpc,
   giteaHostSettings,
   giteaViewSettings,
+  pullByBranchRpc,
   pullFactsRpc,
   reposRpc,
   taskRpc,
@@ -37,7 +38,7 @@ import {
 } from "../shared/protocol";
 import { blank, formatQuery, pageNumbers, parseQuery, PEOPLE } from "../shared/query";
 import { NewIssueModal, StartAgentModal } from "./action-modals";
-import { errorText, giteaKeys, pullFactsQueue, unwrapResult } from "./api";
+import { errorText, giteaKeys, pullByBranchQueue, pullFactsQueue, unwrapResult } from "./api";
 import { BoardsView } from "./boards-view";
 import { hairline, hoverFill, isHovered, pressedFill, RADIUS, softToneColors } from "./design";
 import { DetailView, type DetailTab } from "./detail-view";
@@ -182,59 +183,133 @@ function readMetaLink(metadata: Readonly<Record<string, unknown>> | null | undef
 function CurrentWorkspaceLinkBanner({
   theme,
   workspaceId,
-  onOpen,
+  branchPull,
+  effectiveRepo,
+  onOpenLink,
+  onOpenTask,
 }: {
   theme: PluginSurfaceProps["theme"];
   workspaceId: string;
-  onOpen: (link: { repo: string; number: number; kind: Kind }) => void;
+  branchPull: Task | null;
+  effectiveRepo: string | null;
+  onOpenLink: (link: { repo: string; number: number; kind: Kind }) => void;
+  onOpenTask: (task: Task) => void;
 }) {
   const fs = fontSizes(theme);
   const encoded = useWorkspace(workspaceId, (ws) => {
     const link = readMetaLink(ws.metadata);
     return link ? `${link.kind}|${link.repo}|${link.number}` : null;
   });
-  if (!encoded) return null;
-  const [kind, repo, numStr] = encoded.split("|");
-  const num = Number(numStr);
+
+  const metaLink = useMemo(() => {
+    if (!encoded) return null;
+    const [kind, repo, numStr] = encoded.split("|");
+    return {
+      kind: (kind === "issues" ? "issues" : "pulls") as Kind,
+      repo,
+      number: Number(numStr),
+    };
+  }, [encoded]);
+
+  if (!metaLink && !branchPull) return null;
+
+  const isSameAsBranchPull = Boolean(
+    metaLink &&
+      branchPull &&
+      metaLink.repo === branchPull.repo &&
+      metaLink.number === branchPull.number,
+  );
+
+  const rowStyle = (state: { pressed: boolean; hovered?: boolean }) => ({
+    flexDirection: "row" as const,
+    alignItems: "center" as const,
+    gap: 7,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: RADIUS.sm,
+    borderWidth: 1,
+    borderColor: hairline(theme),
+    backgroundColor: state.pressed
+      ? pressedFill(theme)
+      : isHovered(state)
+        ? theme.colors.surface2
+        : theme.colors.surface1,
+  });
+
+  const renderBranchPullRow = (prefix: string) => {
+    if (!branchPull) return null;
+    const tone = toneOf(branchPull);
+    const repoPrefix = effectiveRepo === branchPull.repo ? "" : shortRepoName(branchPull.repo);
+    return (
+      <Pressable
+        key="branch-pull"
+        accessibilityRole="button"
+        onPress={() => onOpenTask(branchPull)}
+        style={rowStyle}
+      >
+        <Icon name={stateIconName(branchPull)} size={13} color={stateToneColor(theme, tone)} />
+        <Text
+          numberOfLines={1}
+          style={{ flex: 1, color: theme.colors.foregroundMuted, fontSize: fs.sm - 1 }}
+        >
+          {prefix}{" "}
+          <Text
+            style={{ color: theme.colors.foreground, fontWeight: "500", fontFamily: "monospace" }}
+          >
+            {repoPrefix}#{branchPull.number}
+          </Text>{" "}
+          <Text style={{ color: theme.colors.foregroundMuted }}>· {branchPull.title}</Text>
+        </Text>
+        {tone !== "open" ? (
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm - 1 }}>
+            {TONE_TEXT[tone]}
+          </Text>
+        ) : null}
+        <Icon name="ChevronRight" size={13} color={theme.colors.foregroundMuted} />
+      </Pressable>
+    );
+  };
 
   return (
-    <Pressable
-      accessibilityRole="button"
-      onPress={() => onOpen({ repo, number: num, kind: kind === "issues" ? "issues" : "pulls" })}
-      style={(state) => ({
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 7,
-        paddingHorizontal: 10,
-        paddingVertical: 7,
-        marginHorizontal: 8,
-        marginTop: 8,
-        borderRadius: RADIUS.sm,
-        borderWidth: 1,
-        borderColor: hairline(theme),
-        backgroundColor: state.pressed
-          ? pressedFill(theme)
-          : isHovered(state)
-            ? theme.colors.surface2
-            : theme.colors.surface1,
-      })}
-    >
-      <Icon
-        name={kind === "issues" ? "CircleDot" : "GitPullRequest"}
-        size={13}
-        color={theme.colors.foregroundMuted}
-      />
-      <Text
-        numberOfLines={1}
-        style={{ flex: 1, color: theme.colors.foregroundMuted, fontSize: fs.sm - 1 }}
-      >
-        已关联{" "}
-        <Text style={{ color: theme.colors.foreground, fontWeight: "500", fontFamily: "monospace" }}>
-          {shortRepoName(repo)}#{num}
-        </Text>
-      </Text>
-      <Icon name="ChevronRight" size={13} color={theme.colors.foregroundMuted} />
-    </Pressable>
+    <View style={{ gap: 6, marginHorizontal: 8, marginTop: 8 }}>
+      {isSameAsBranchPull
+        ? renderBranchPullRow("已关联")
+        : (
+          <>
+            {renderBranchPullRow("当前分支")}
+            {metaLink ? (
+              <Pressable
+                key="meta-link"
+                accessibilityRole="button"
+                onPress={() => onOpenLink(metaLink)}
+                style={rowStyle}
+              >
+                <Icon
+                  name={metaLink.kind === "issues" ? "CircleDot" : "GitPullRequest"}
+                  size={13}
+                  color={theme.colors.foregroundMuted}
+                />
+                <Text
+                  numberOfLines={1}
+                  style={{ flex: 1, color: theme.colors.foregroundMuted, fontSize: fs.sm - 1 }}
+                >
+                  已关联{" "}
+                  <Text
+                    style={{
+                      color: theme.colors.foreground,
+                      fontWeight: "500",
+                      fontFamily: "monospace",
+                    }}
+                  >
+                    {shortRepoName(metaLink.repo)}#{metaLink.number}
+                  </Text>
+                </Text>
+                <Icon name="ChevronRight" size={13} color={theme.colors.foregroundMuted} />
+              </Pressable>
+            ) : null}
+          </>
+        )}
+    </View>
   );
 }
 
@@ -503,6 +578,7 @@ export function GiteaApp({
 
   const fetchAccount = useRpc(accountRpc);
   const detectRepo = useRpc(detectRepoRpc);
+  const fetchPullByBranch = useRpc(pullByBranchRpc);
   const fetchRepos = useRpc(reposRpc);
   const fetchTasks = useRpc(tasksRpc);
   const fetchTaskDetail = useRpc(taskRpc);
@@ -591,6 +667,22 @@ export function GiteaApp({
     staleTime: 5 * 60 * 1000,
     retry: false,
   });
+
+  const lookupBranch = isLookupBranch(workspaceBranch) ? workspaceBranch.trim() : null;
+  const branchPullQuery = useQuery({
+    queryKey: giteaKeys.pullByBranch(host.id, workspaceCwd ?? "", lookupBranch ?? ""),
+    queryFn: async () => {
+      const res = await pullByBranchQueue(() =>
+        fetchPullByBranch({ cwd: workspaceCwd!, branch: lookupBranch! }),
+      );
+      return res.ok ? res.value : null;
+    },
+    enabled: Boolean(account && workspaceCwd && lookupBranch),
+    staleTime: 45_000,
+    gcTime: 10 * 60_000,
+    retry: false,
+  });
+  const branchPull = branchPullQuery.data ?? null;
 
   const autoDetectedRepo = detectRepoQuery.data?.repo ?? null;
   const isUsingAutoRepo = Boolean(
@@ -694,13 +786,29 @@ export function GiteaApp({
   const isSplit =
     !layout.compact && containerWidth >= 960 && pageKind !== "projects" && !detailExpanded;
 
-  // Auto-select first task in Split View when list loads and nothing is selected
+  // Auto-select branch PR (when in a workspace panel) or first task in Split View
   const taskPage = tasksQuery.data;
   useEffect(() => {
-    if (!isSplit || !taskPage || taskPage.items.length === 0) return;
-    if (selectedTask) return;
+    if (!isSplit || selectedTask) return;
+    if (pageKind === "pulls" && workspaceCwd && lookupBranch) {
+      if (branchPullQuery.isLoading) return;
+      if (branchPull) {
+        setSelectedTask({ task: branchPull, tab: "talk" });
+        return;
+      }
+    }
+    if (!taskPage || taskPage.items.length === 0) return;
     setSelectedTask({ task: taskPage.items[0], tab: "talk" });
-  }, [isSplit, taskPage, selectedTask]);
+  }, [
+    isSplit,
+    selectedTask,
+    pageKind,
+    workspaceCwd,
+    lookupBranch,
+    branchPullQuery.isLoading,
+    branchPull,
+    taskPage,
+  ]);
 
   const setQueryString = (next: string) => {
     setPageNum(1);
@@ -769,11 +877,25 @@ export function GiteaApp({
   };
 
   const refreshAll = async () => {
+    const refreshBranchPull =
+      workspaceCwd && lookupBranch
+        ? fetchPullByBranch({ cwd: workspaceCwd, branch: lookupBranch, fresh: true })
+            .then((res) => {
+              if (res.ok) {
+                queryClient.setQueryData(
+                  giteaKeys.pullByBranch(host.id, workspaceCwd, lookupBranch),
+                  res.value,
+                );
+              }
+            })
+            .catch(() => {})
+        : queryClient.invalidateQueries({ queryKey: ["gitea", host.id, "pullByBranch"] });
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ["gitea", host.id, "pullFacts"] }),
       queryClient.invalidateQueries({ queryKey: ["gitea", host.id, "repoFacts"] }),
       queryClient.invalidateQueries({ queryKey: ["gitea", host.id, "tasks"] }),
       queryClient.invalidateQueries({ queryKey: ["gitea-paseo-ws", host.id] }),
+      refreshBranchPull,
       reposQuery.refetch(),
     ]);
   };
@@ -830,6 +952,7 @@ export function GiteaApp({
           }}
           onChanged={() => {
             void queryClient.invalidateQueries({ queryKey: ["gitea", host.id, "pullFacts"] });
+            void queryClient.invalidateQueries({ queryKey: ["gitea", host.id, "pullByBranch"] });
             void queryClient.invalidateQueries({ queryKey: ["gitea", host.id, "tasks"] });
             void queryClient.invalidateQueries({ queryKey: ["gitea-paseo-ws", host.id] });
           }}
@@ -1359,7 +1482,9 @@ export function GiteaApp({
               <CurrentWorkspaceLinkBanner
                 theme={theme}
                 workspaceId={workspaceId}
-                onOpen={(link) => {
+                branchPull={branchPull}
+                effectiveRepo={effectiveRepo}
+                onOpenLink={(link) => {
                   void fetchTaskDetail({
                     kind: link.kind,
                     repo: link.repo,
@@ -1369,6 +1494,7 @@ export function GiteaApp({
                     .then((detail) => setSelectedTask({ task: detail.task, tab: "talk" }))
                     .catch((err) => toast.error(errorText(err)));
                 }}
+                onOpenTask={(task) => setSelectedTask({ task, tab: "talk" })}
               />
             ) : null}
             <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 6 }}>
@@ -1397,6 +1523,7 @@ export function GiteaApp({
                 onBack={() => setSelectedTask(null)}
                 onChanged={() => {
                   void queryClient.invalidateQueries({ queryKey: ["gitea", host.id, "pullFacts"] });
+                  void queryClient.invalidateQueries({ queryKey: ["gitea", host.id, "pullByBranch"] });
                   void queryClient.invalidateQueries({ queryKey: ["gitea", host.id, "tasks"] });
                   void queryClient.invalidateQueries({ queryKey: ["gitea-paseo-ws", host.id] });
                 }}
@@ -1448,7 +1575,9 @@ export function GiteaApp({
                     <CurrentWorkspaceLinkBanner
                       theme={theme}
                       workspaceId={workspaceId}
-                      onOpen={(link) => {
+                      branchPull={branchPull}
+                      effectiveRepo={effectiveRepo}
+                      onOpenLink={(link) => {
                         void fetchTaskDetail({
                           kind: link.kind,
                           repo: link.repo,
@@ -1458,6 +1587,7 @@ export function GiteaApp({
                           .then((detail) => setSelectedTask({ task: detail.task, tab: "talk" }))
                           .catch((err) => toast.error(errorText(err)));
                       }}
+                      onOpenTask={(task) => setSelectedTask({ task, tab: "talk" })}
                     />
                   </View>
                 ) : null}

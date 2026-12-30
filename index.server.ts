@@ -1,7 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { httpsTransport } from "./server/gitea.ts";
 import { createServerHandlers } from "./server/handlers.ts";
-import { detectRepoFromCwd, discoverLogins } from "./server/tea-auth.ts";
+import { detectBranchFromCwd, detectRepoFromCwd, discoverLogins } from "./server/tea-auth.ts";
 import {
   accountRpc,
   avatarRpc,
@@ -12,6 +12,7 @@ import {
   detectRepoRpc,
   giteaHostSettings,
   mergeRpc,
+  pullByBranchRpc,
   pullFactsRpc,
   repoFactsRpc,
   reposRpc,
@@ -32,6 +33,7 @@ export default function contribute(server: PluginServerContext) {
     transport: httpsTransport,
     discover: () => discoverLogins(),
     detectRepo: detectRepoFromCwd,
+    detectBranch: detectBranchFromCwd,
     readHostSettings: async () => {
       const current = await hostSettings.read();
       return current.status === "ready"
@@ -45,6 +47,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(reposRpc, handlers.repos);
   server.handle(tasksRpc, handlers.tasks);
   server.handle(taskRpc, handlers.task);
+  server.handle(pullByBranchRpc, handlers.pullByBranch);
   server.handle(pullFactsRpc, handlers.pullFacts);
   server.handle(repoFactsRpc, handlers.repoFacts);
   server.handle(avatarRpc, handlers.avatar);

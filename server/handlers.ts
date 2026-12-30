@@ -1,8 +1,9 @@
 // RPC handlers backing the Gitea Browser plugin using automatic `tea` CLI / env discovery.
 import type { RpcInput } from "@getpaseo/plugin";
 import { createClient, type Server, type Transport } from "./gitea.ts";
-import { createTasks } from "./tasks.ts";
+import { createTasks, type RawPullListItem } from "./tasks.ts";
 import {
+  detectBranchFromCwd,
   detectRepoFromCwd,
   selectLogin,
   type DiscoveryResult,
@@ -10,6 +11,7 @@ import {
 } from "./tea-auth.ts";
 import {
   formatAttachmentSnapshot,
+  isLookupBranch,
   keyOf,
   kindOfTask,
   TONE_TEXT,
@@ -24,6 +26,7 @@ import type {
   createIssueRpc,
   detectRepoRpc,
   mergeRpc,
+  pullByBranchRpc,
   pullFactsRpc,
   repoFactsRpc,
   reposRpc,
@@ -34,6 +37,7 @@ import type {
   setLabelsRpc,
   setReviewersRpc,
   setStateRpc,
+  Task,
   taskRpc,
   tasksRpc,
   updateTaskRpc,
@@ -66,6 +70,23 @@ export interface ServerHandlersDeps {
     cwd: string,
     logins: ResolvedLogin[],
   ) => Promise<{ repo: string; loginName: string | null } | null>;
+  detectBranch?: (cwd: string) => Promise<string | null>;
+}
+
+const MAX_CACHE_ENTRIES = 200;
+const DETECT_REPO_TTL_MS = 60_000;
+const PULL_LIST_TTL_MS = 20_000;
+
+type CacheEntry<T> = { value: T; expiresAt: number };
+
+function setBoundedCache<T>(map: Map<string, T>, key: string, value: T): void {
+  if (map.has(key)) map.delete(key);
+  while (map.size >= MAX_CACHE_ENTRIES) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+  map.set(key, value);
 }
 
 export function createServerHandlers({
@@ -73,10 +94,96 @@ export function createServerHandlers({
   discover,
   readHostSettings,
   detectRepo = detectRepoFromCwd,
+  detectBranch = detectBranchFromCwd,
 }: ServerHandlersDeps) {
   const gitea = createClient(transport);
   const tasks = createTasks(transport);
   const usernameCache = new Map<string, string>();
+  const detectRepoCache = new Map<
+    string,
+    CacheEntry<{ repo: string; loginName: string | null } | null>
+  >();
+  const detectRepoInFlight = new Map<
+    string,
+    Promise<{ repo: string; loginName: string | null } | null>
+  >();
+  const pullListCache = new Map<string, CacheEntry<RawPullListItem[]>>();
+  const pullListInFlight = new Map<string, Promise<RawPullListItem[]>>();
+
+  async function cachedDetectRepo(
+    cwd: string,
+    logins: ResolvedLogin[],
+    fresh = false,
+  ): Promise<{ repo: string; loginName: string | null } | null> {
+    const loginsKey = logins.map((entry) => `${entry.name}@${entry.url}`).join(",");
+    const key = `${cwd}\0${loginsKey}`;
+    if (!fresh) {
+      const cached = detectRepoCache.get(key);
+      if (cached && cached.expiresAt > Date.now()) return cached.value;
+      const inFlight = detectRepoInFlight.get(key);
+      if (inFlight) return inFlight;
+    }
+    const pending = detectRepo(cwd, logins).then((value) => {
+      setBoundedCache(detectRepoCache, key, {
+        value,
+        expiresAt: Date.now() + DETECT_REPO_TTL_MS,
+      });
+      return value;
+    });
+    if (!fresh) {
+      detectRepoInFlight.set(key, pending);
+    }
+    try {
+      return await pending;
+    } finally {
+      if (detectRepoInFlight.get(key) === pending) {
+        detectRepoInFlight.delete(key);
+      }
+    }
+  }
+
+  async function cachedListPulls(
+    server: Server,
+    repo: string,
+    state: "open" | "closed",
+    maxPages: number,
+    fresh = false,
+  ): Promise<RawPullListItem[]> {
+    const key = `${server.url}|${repo}|${state}`;
+    if (!fresh) {
+      const cached = pullListCache.get(key);
+      if (cached && cached.expiresAt > Date.now()) return cached.value;
+      const inFlight = pullListInFlight.get(key);
+      if (inFlight) return inFlight;
+    }
+    const pending = tasks.listPulls(server, repo, state, maxPages).then((value) => {
+      setBoundedCache(pullListCache, key, {
+        value,
+        expiresAt: Date.now() + PULL_LIST_TTL_MS,
+      });
+      return value;
+    });
+    if (!fresh) {
+      pullListInFlight.set(key, pending);
+    }
+    try {
+      return await pending;
+    } finally {
+      if (pullListInFlight.get(key) === pending) {
+        pullListInFlight.delete(key);
+      }
+    }
+  }
+
+  function invalidatePullListCache(repo: string): void {
+    const marker = `|${repo}|`;
+    for (const key of pullListCache.keys()) {
+      if (key.includes(marker)) pullListCache.delete(key);
+    }
+    for (const key of pullListInFlight.keys()) {
+      if (key.includes(marker)) pullListInFlight.delete(key);
+    }
+  }
 
   async function resolveUsername(entry: ResolvedLogin): Promise<string> {
     if (entry.login) return entry.login;
@@ -143,7 +250,28 @@ export function createServerHandlers({
     detectRepo: ({ cwd }: RpcInput<typeof detectRepoRpc>) =>
       settle(async () => {
         const { logins } = await discover();
-        return detectRepo(cwd, logins);
+        return cachedDetectRepo(cwd, logins);
+      }),
+
+    pullByBranch: ({ cwd, branch, fresh }: RpcInput<typeof pullByBranchRpc>) =>
+      settle<Task | null>(async () => {
+        const cleanCwd = cwd.trim();
+        if (!cleanCwd) return null;
+        const resolvedBranch = branch?.trim() || (await detectBranch(cleanCwd)) || "";
+        if (!isLookupBranch(resolvedBranch)) return null;
+        const [{ logins }, settings] = await Promise.all([discover(), readHostSettings()]);
+        const selected = selectLogin(logins, settings.selectedLogin);
+        if (!selected) return null;
+        const detected = await cachedDetectRepo(cleanCwd, logins, Boolean(fresh));
+        if (!detected) return null;
+        const matchedLogin = detected.loginName
+          ? logins.find((entry) => entry.name === detected.loginName)
+          : null;
+        if (matchedLogin && matchedLogin.url !== selected.url) return null;
+        const server: Server = { url: selected.url, token: selected.token };
+        return tasks.findPullByBranch(server, detected.repo, resolvedBranch, (state, maxPages) =>
+          cachedListPulls(server, detected.repo, state, maxPages, Boolean(fresh)),
+        );
       }),
 
     repos: (_input: RpcInput<typeof reposRpc>) =>
@@ -180,14 +308,23 @@ export function createServerHandlers({
       settle(async () => done(tasks.comment((await requireServer()).server, { repo, number }, body))),
 
     setState: ({ kind, state, repo, number }: RpcInput<typeof setStateRpc>) =>
-      settle(async () =>
-        done(tasks.setState((await requireServer()).server, kind, { repo, number }, state)),
-      ),
+      settle(async () => {
+        await tasks.setState((await requireServer()).server, kind, { repo, number }, state);
+        invalidatePullListCache(repo);
+        return null;
+      }),
 
     updateTask: ({ kind, repo, number, title, body }: RpcInput<typeof updateTaskRpc>) =>
-      settle(async () =>
-        done(tasks.update((await requireServer()).server, kind, { repo, number }, { title, body })),
-      ),
+      settle(async () => {
+        await tasks.update(
+          (await requireServer()).server,
+          kind,
+          { repo, number },
+          { title, body },
+        );
+        invalidatePullListCache(repo);
+        return null;
+      }),
 
     setLabels: ({ labels, repo, number }: RpcInput<typeof setLabelsRpc>) =>
       settle(async () =>
@@ -210,9 +347,11 @@ export function createServerHandlers({
       ),
 
     merge: ({ repo, number, ...options }: RpcInput<typeof mergeRpc>) =>
-      settle(async () =>
-        done(tasks.merge((await requireServer()).server, { repo, number }, options)),
-      ),
+      settle(async () => {
+        await tasks.merge((await requireServer()).server, { repo, number }, options);
+        invalidatePullListCache(repo);
+        return null;
+      }),
 
     searchAttachment: async ({ query }: RpcInput<typeof searchAttachmentRpc>) => {
       const [{ logins }, settings] = await Promise.all([discover(), readHostSettings()]);

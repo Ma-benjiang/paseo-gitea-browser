@@ -246,6 +246,17 @@ export const pullFactsRpc = defineRpc({
   output: resultSchema(PullFactsSchema),
 });
 
+export const pullByBranchRpc = defineRpc({
+  name: "gitea.pull_by_branch",
+  permissions: ["workspace.read"],
+  input: z.object({
+    cwd: z.string(),
+    branch: z.string().nullable().optional(),
+    fresh: z.boolean().optional(),
+  }),
+  output: resultSchema(TaskSchema.nullable()),
+});
+
 export const repoFactsRpc = defineRpc({
   name: "gitea.repo_facts",
   input: z.object({ repo: z.string() }),

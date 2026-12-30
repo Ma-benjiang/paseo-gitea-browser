@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Call, Reply, Transport } from "./gitea.ts";
-import { createTasks, reviewersOf } from "./tasks.ts";
+import { createTasks, matchPullByBranch, reviewersOf, type RawPullListItem } from "./tasks.ts";
 import type { Filters } from "../shared/protocol.ts";
 
 const json = (value: unknown, total: number | null = null, status = 200): Reply => ({
@@ -278,4 +278,94 @@ test("updates PR/Issue title and allows clearing normal description", async () =
       ["/repos/a/b/issues/7", { body: "" }],
     ],
   );
+});
+
+const rawPull = (number: number, more: Partial<RawPullListItem> = {}): RawPullListItem => ({
+  number,
+  title: `PR ${number}`,
+  state: "open",
+  draft: false,
+  merged: false,
+  html_url: `https://git.test/acme/app/pulls/${number}`,
+  updated_at: "2026-12-01T00:00:00Z",
+  user: { login: "ann" },
+  head: { label: "feat/demo", ref: "feat/demo", repo: { full_name: "acme/app" } },
+  base: { label: "main", ref: "main", repo: { full_name: "acme/app" } },
+  ...more,
+});
+
+test("matchPullByBranch skips forks, handles label fallback, and prefers open then merged", () => {
+  const forkSameRef = rawPull(1, {
+    head: { label: "bob:feat/x", ref: "feat/x", repo: { full_name: "bob/app" } },
+  });
+  const forkByLabelOnly = rawPull(2, {
+    head: { label: "carol:feat/x" },
+  });
+  const sameRepoLabelOnly = rawPull(3, {
+    state: "closed",
+    merged: false,
+    head: { label: "acme:feat/x" },
+  });
+  const sameRepoMerged = rawPull(4, {
+    state: "closed",
+    merged: true,
+    head: { label: "feat/x", ref: "feat/x", repo: { full_name: "acme/app" } },
+  });
+  const sameRepoOpen = rawPull(5, {
+    state: "open",
+    head: { label: "feat/x", ref: "feat/x", repo: { full_name: "acme/app" } },
+  });
+
+  assert.equal(matchPullByBranch([forkSameRef, forkByLabelOnly], "acme/app", "feat/x"), null);
+  assert.equal(
+    matchPullByBranch([forkSameRef, sameRepoLabelOnly, sameRepoMerged], "acme/app", "feat/x")?.number,
+    4,
+  );
+  assert.equal(
+    matchPullByBranch(
+      [forkSameRef, sameRepoLabelOnly, sameRepoMerged, sameRepoOpen],
+      "acme/app",
+      "feat/x",
+    )?.number,
+    5,
+  );
+  assert.equal(matchPullByBranch([sameRepoLabelOnly], "acme/app", "feat/x")?.number, 3);
+});
+
+test("findPullByBranch stops after open hit, falls back to closed, and handles missing updated_at", async () => {
+  const openHit = setup(() =>
+    json([
+      rawPull(11, {
+        draft: true,
+        updated_at: undefined,
+        created_at: undefined,
+        head: { label: "feat/open", ref: "feat/open", repo: { full_name: "acme/app" } },
+      }),
+    ]),
+  );
+  const foundOpen = await openHit.tasks.findPullByBranch(server, "acme/app", "feat/open");
+  assert.equal(foundOpen?.number, 11);
+  assert.equal(foundOpen?.draft, true);
+  assert.equal(foundOpen?.updatedAt, 0);
+  assert.equal(openHit.seen.length, 1);
+  assert.equal(openHit.seen[0].path, "/repos/acme/app/pulls?state=open&sort=recentupdate&limit=50&page=1");
+
+  const fallback = setup((url) => {
+    const state = url.searchParams.get("state");
+    if (state === "open") return json([rawPull(12, { head: { label: "other", ref: "other", repo: { full_name: "acme/app" } } })]);
+    return json([
+      rawPull(20, { state: "closed", merged: false, head: { label: "feat/old", ref: "feat/old", repo: { full_name: "acme/app" } } }),
+      rawPull(21, { state: "closed", merged_at: "2026-12-02T00:00:00Z", head: { label: "feat/old", ref: "feat/old", repo: { full_name: "acme/app" } } }),
+    ]);
+  });
+  const foundMerged = await fallback.tasks.findPullByBranch(server, "acme/app", "feat/old");
+  assert.equal(foundMerged?.number, 21);
+  assert.equal(foundMerged?.merged, true);
+  assert.equal(fallback.seen.length, 2);
+
+  const skipped = setup(() => json([]));
+  assert.equal(await skipped.tasks.findPullByBranch(server, "acme/app", "main"), null);
+  assert.equal(await skipped.tasks.findPullByBranch(server, "acme/app", "MASTER"), null);
+  assert.equal(await skipped.tasks.findPullByBranch(server, "acme/app", "HEAD"), null);
+  assert.equal(skipped.seen.length, 0);
 });

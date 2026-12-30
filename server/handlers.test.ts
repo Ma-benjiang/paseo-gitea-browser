@@ -245,3 +245,178 @@ test("updateTask RPC patches task and returns errors cleanly", async () => {
   });
   assert.equal(bad.ok, false);
 });
+
+test("pullByBranch coalesces concurrent repo lookups, honors fresh, and invalidates on merge/setState", async () => {
+  const logins: ResolvedLogin[] = [
+    {
+      name: "default",
+      url: "https://git.test",
+      login: "ann",
+      token: "t",
+      sshHost: "git.test",
+      isDefault: true,
+      source: "tea",
+    },
+  ];
+  let pullListCalls = 0;
+  let version = 1;
+  let releaseGate: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    releaseGate = resolve;
+  });
+
+  const transport: Transport = async (url, _token, options) => {
+    const method = options?.method ?? "GET";
+    if (method === "POST" || method === "PATCH") {
+      version++;
+      return { status: 200, total: null, text: "{}" };
+    }
+    if (url.pathname.endsWith("/pulls")) {
+      pullListCalls++;
+      if (pullListCalls === 1) await gate;
+      if (url.searchParams.get("state") === "closed") return json([]);
+      return json([
+        {
+          number: 10,
+          title: `Feature A v${version}`,
+          state: "open",
+          draft: false,
+          merged: false,
+          html_url: "https://git.test/acme/app/pulls/10",
+          updated_at: "2026-12-01T00:00:00Z",
+          user: { login: "ann" },
+          head: { label: "feat/a", ref: "feat/a", repo: { full_name: "acme/app" } },
+          base: { label: "main", ref: "main", repo: { full_name: "acme/app" } },
+        },
+        {
+          number: 11,
+          title: `Feature B v${version}`,
+          state: "open",
+          draft: false,
+          merged: false,
+          html_url: "https://git.test/acme/app/pulls/11",
+          updated_at: "2026-12-01T00:00:00Z",
+          user: { login: "ann" },
+          head: { label: "feat/b", ref: "feat/b", repo: { full_name: "acme/app" } },
+          base: { label: "main", ref: "main", repo: { full_name: "acme/app" } },
+        },
+      ]);
+    }
+    return json([]);
+  };
+
+  let branchLookups = 0;
+  const handlers = createServerHandlers({
+    transport,
+    discover: async () => ({ logins, checkedPaths: [] }),
+    readHostSettings: async () => ({ defaultRepo: "", selectedLogin: "" }),
+    detectRepo: async () => ({ repo: "acme/app", loginName: "default" }),
+    detectBranch: async (cwd) => {
+      branchLookups++;
+      return cwd === "/wt-a" ? "feat/a" : "feat/b";
+    },
+  });
+
+  // Two concurrent worktrees without explicit branch fall back to detectBranch and coalesce into 1 GET /pulls
+  const pA = handlers.pullByBranch({ cwd: "/wt-a" });
+  const pB = handlers.pullByBranch({ cwd: "/wt-b" });
+  await new Promise((r) => setTimeout(r, 10));
+  releaseGate();
+  const [resA, resB] = await Promise.all([pA, pB]);
+
+  assert.equal(branchLookups, 2);
+  assert.equal(pullListCalls, 1);
+  assert.equal(resA.ok && resA.value?.number, 10);
+  assert.equal(resB.ok && resB.value?.number, 11);
+
+  // Cached hit does not call GET /pulls again
+  const cached = await handlers.pullByBranch({ cwd: "/wt-a", branch: "feat/a" });
+  assert.equal(cached.ok && cached.value?.title, "Feature A v1");
+  assert.equal(pullListCalls, 1);
+
+  // fresh: true bypasses cache
+  version = 2;
+  const refreshed = await handlers.pullByBranch({ cwd: "/wt-a", branch: "feat/a", fresh: true });
+  assert.equal(pullListCalls, 2);
+  assert.equal(refreshed.ok && refreshed.value?.title, "Feature A v2");
+
+  // merge invalidates repo cache
+  await handlers.merge({
+    repo: "acme/app",
+    number: 10,
+    style: "squash",
+    sha: "abc",
+    deleteBranch: false,
+    whenChecksSucceed: false,
+  });
+  const afterMerge = await handlers.pullByBranch({ cwd: "/wt-a", branch: "feat/a" });
+  assert.equal(pullListCalls, 3);
+  assert.equal(afterMerge.ok && afterMerge.value?.title, "Feature A v3");
+
+  // setState invalidates repo cache
+  await handlers.setState({ kind: "pulls", repo: "acme/app", number: 10, state: "closed" });
+  const afterState = await handlers.pullByBranch({ cwd: "/wt-a", branch: "feat/a" });
+  assert.equal(pullListCalls, 4);
+  assert.equal(afterState.ok && afterState.value?.title, "Feature A v4");
+});
+
+test("pullByBranch returns null for missing login, non-Gitea repo, default branch, or mismatched host", async () => {
+  const workLogin: ResolvedLogin = {
+    name: "work",
+    url: "https://git.work.example",
+    login: "ann",
+    token: "t1",
+    sshHost: "git.work.example",
+    isDefault: true,
+    source: "tea",
+  };
+  const homeLogin: ResolvedLogin = {
+    name: "home",
+    url: "https://git.home.example",
+    login: "ann",
+    token: "t2",
+    sshHost: "git.home.example",
+    isDefault: false,
+    source: "tea",
+  };
+  let transportCalls = 0;
+  const transport: Transport = async () => {
+    transportCalls++;
+    return json([]);
+  };
+
+  const noLoginHandlers = createServerHandlers({
+    transport,
+    discover: async () => ({ logins: [], checkedPaths: [] }),
+    readHostSettings: async () => ({ defaultRepo: "", selectedLogin: "" }),
+  });
+  assert.deepEqual(await noLoginHandlers.pullByBranch({ cwd: "/repo", branch: "feat/a" }), {
+    ok: true,
+    value: null,
+  });
+
+  const mismatchedHandlers = createServerHandlers({
+    transport,
+    discover: async () => ({ logins: [workLogin, homeLogin], checkedPaths: [] }),
+    readHostSettings: async () => ({ defaultRepo: "", selectedLogin: "work" }),
+    detectRepo: async (cwd) => {
+      if (cwd === "/non-gitea") return null;
+      if (cwd === "/home-repo") return { repo: "me/personal", loginName: "home" };
+      return { repo: "acme/app", loginName: "work" };
+    },
+  });
+
+  assert.deepEqual(await mismatchedHandlers.pullByBranch({ cwd: "/repo", branch: "main" }), {
+    ok: true,
+    value: null,
+  });
+  assert.deepEqual(await mismatchedHandlers.pullByBranch({ cwd: "/non-gitea", branch: "feat/a" }), {
+    ok: true,
+    value: null,
+  });
+  assert.deepEqual(await mismatchedHandlers.pullByBranch({ cwd: "/home-repo", branch: "feat/a" }), {
+    ok: true,
+    value: null,
+  });
+  assert.equal(transportCalls, 0);
+});

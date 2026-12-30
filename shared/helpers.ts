@@ -70,3 +70,11 @@ export function parseTargetRef(input: string): { repo: string; number: number } 
   if (!Number.isSafeInteger(number) || number < 1) return null;
   return { repo, number };
 }
+
+const SKIP_LOOKUP_BRANCHES = new Set(["main", "master", "head"]);
+
+export function isLookupBranch(branch: string | null | undefined): branch is string {
+  const trimmed = branch?.trim() ?? "";
+  if (!trimmed) return false;
+  return !SKIP_LOOKUP_BRANCHES.has(trimmed.toLowerCase());
+}

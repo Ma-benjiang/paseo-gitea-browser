@@ -30,6 +30,7 @@ export function limiter(limit: number): <T>(job: () => Promise<T>) => Promise<T>
 }
 
 export const pullFactsQueue = limiter(6);
+export const pullByBranchQueue = limiter(4);
 export const avatarQueue = limiter(4);
 
 export const giteaKeys = {
@@ -42,6 +43,8 @@ export const giteaKeys = {
     ["gitea", hostId, "task", kind, repo, number] as const,
   pullFacts: (hostId: string, repo: string, number: number, updatedAt: number) =>
     ["gitea", hostId, "pullFacts", repo, number, updatedAt] as const,
+  pullByBranch: (hostId: string, cwd: string, branch: string) =>
+    ["gitea", hostId, "pullByBranch", cwd, branch] as const,
   repoFacts: (hostId: string, repo: string) => ["gitea", hostId, "repoFacts", repo] as const,
   avatar: (hostId: string, url: string) => ["gitea", hostId, "avatar", url] as const,
   boards: (hostId: string, repo: string) => ["gitea", hostId, "boards", repo] as const,
