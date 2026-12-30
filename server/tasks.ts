@@ -123,10 +123,10 @@ const toTask = (raw: RawTask, repo: string | null): Task => ({
   url: raw.html_url,
 });
 
+const CLIP_NOTICE = "…（内容过长，请在 Gitea 查看全文）";
+
 const clip = (text: string | null | undefined, limit: number): string =>
-  text && text.length > limit
-    ? `${text.slice(0, limit)}\n\n…（内容过长，请在 Gitea 查看全文）`
-    : (text ?? "");
+  text && text.length > limit ? `${text.slice(0, limit)}\n\n${CLIP_NOTICE}` : (text ?? "");
 
 const VERDICTS: Record<string, Verdict> = {
   APPROVED: "approved",
@@ -428,6 +428,7 @@ export function createTasks(transport: Transport) {
         task: toTask(issue.data, repo),
         createdAt: Date.parse(issue.data.created_at ?? issue.data.updated_at),
         body: clip(issue.data.body, MAX_BODY),
+        bodyTruncated: (issue.data.body?.length ?? 0) > MAX_BODY,
         milestone: issue.data.milestone?.title ?? null,
         pull: pull?.facts ?? null,
         thread,
@@ -550,6 +551,38 @@ export function createTasks(transport: Transport) {
       state: "open" | "closed",
     ): Promise<void> {
       await write(server, "PATCH", itemPath(repo, kind, number), { state });
+    },
+
+    async update(
+      server: Server,
+      kind: Kind,
+      { repo, number }: Target,
+      patch: { title?: string; body?: string },
+    ): Promise<void> {
+      const payload: { title?: string; body?: string } = {};
+      if (patch.title !== undefined) {
+        const trimmed = patch.title.trim();
+        if (!trimmed) throw new Error("标题不能为空。");
+        payload.title = trimmed;
+      }
+      if (patch.body !== undefined) {
+        if (patch.body.includes(CLIP_NOTICE)) {
+          throw new Error(
+            "正文包含截断占位符，已阻止保存以防误覆盖原文，请在 Gitea 网页中编辑。",
+          );
+        }
+        const { data: current } = await read<RawTask>(server, itemPath(repo, "issues", number));
+        if ((current.body?.length ?? 0) > MAX_BODY) {
+          throw new Error(
+            "原正文超过 40,000 字已被截断，为防止误覆盖原文，请在 Gitea 网页中编辑正文。",
+          );
+        }
+        payload.body = patch.body;
+      }
+      if (payload.title === undefined && payload.body === undefined) {
+        throw new Error("没有需要保存的修改。");
+      }
+      await write(server, "PATCH", itemPath(repo, kind, number), payload);
     },
 
     async setLabels(server: Server, { repo, number }: Target, labels: number[]): Promise<void> {

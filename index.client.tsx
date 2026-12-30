@@ -117,6 +117,24 @@ export default function contribute(client: PluginClientContext) {
   );
 
   cleanups.push(
+    client.addAction({
+      id: "edit.save",
+      title: "保存 PR / Issue 编辑",
+      icon: "Check",
+      context: "global",
+    }),
+  );
+
+  cleanups.push(
+    client.addAction({
+      id: "edit.cancel",
+      title: "取消 PR / Issue 编辑",
+      icon: "X",
+      context: "global",
+    }),
+  );
+
+  cleanups.push(
     client.addKeybinding({
       action: "open",
       combo: "Mod+Alt+G",
@@ -128,6 +146,22 @@ export default function contribute(client: PluginClientContext) {
       action: "search.focus",
       combo: "Mod+F",
       when: { scope: "gitea-list" },
+    }),
+  );
+
+  cleanups.push(
+    client.addKeybinding({
+      action: "edit.save",
+      combo: "Mod+Enter",
+      when: { scope: "gitea-detail-edit" },
+    }),
+  );
+
+  cleanups.push(
+    client.addKeybinding({
+      action: "edit.cancel",
+      combo: "Escape",
+      when: { scope: "gitea-detail-edit" },
     }),
   );
 

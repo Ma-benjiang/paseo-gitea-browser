@@ -197,3 +197,51 @@ test("formats attachment search items using auto-discovered login", async () => 
   assert.equal(attachments.items[0].resourceType, "pull_request");
   assert.equal(attachments.items[0].text.includes("Repro steps here"), true);
 });
+
+test("updateTask RPC patches task and returns errors cleanly", async () => {
+  const logins: ResolvedLogin[] = [
+    {
+      name: "default",
+      url: "https://git.test",
+      login: "ann",
+      token: "t",
+      sshHost: "git.test",
+      isDefault: true,
+      source: "tea",
+    },
+  ];
+  const calls: { method: string; path: string; body: unknown }[] = [];
+  const transport: Transport = async (url, _token, options) => {
+    const method = options?.method ?? "GET";
+    calls.push({ method, path: url.pathname, body: options?.body });
+    if (method === "GET") return json({ number: 5, title: "Old", body: "Old body", state: "open" });
+    return json({ number: 5 });
+  };
+  const handlers = createServerHandlers({
+    transport,
+    discover: async () => ({ logins, checkedPaths: [] }),
+    readHostSettings: async () => ({ defaultRepo: "", selectedLogin: "" }),
+  });
+
+  assert.deepEqual(
+    await handlers.updateTask({
+      kind: "pulls",
+      repo: "acme/app",
+      number: 5,
+      title: "New",
+      body: "",
+    }),
+    { ok: true, value: null },
+  );
+  assert.equal(calls[1].method, "PATCH");
+  assert.equal(calls[1].path.endsWith("/repos/acme/app/pulls/5"), true);
+  assert.deepEqual(calls[1].body, { title: "New", body: "" });
+
+  const bad = await handlers.updateTask({
+    kind: "issues",
+    repo: "acme/app",
+    number: 5,
+    title: "   ",
+  });
+  assert.equal(bad.ok, false);
+});

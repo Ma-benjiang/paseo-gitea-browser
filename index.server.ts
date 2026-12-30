@@ -23,6 +23,7 @@ import {
   setStateRpc,
   taskRpc,
   tasksRpc,
+  updateTaskRpc,
 } from "./shared/protocol.ts";
 
 export default function contribute(server: PluginServerContext) {
@@ -52,6 +53,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(createIssueRpc, handlers.createIssue);
   server.handle(commentRpc, handlers.comment);
   server.handle(setStateRpc, handlers.setState);
+  server.handle(updateTaskRpc, handlers.updateTask);
   server.handle(setLabelsRpc, handlers.setLabels);
   server.handle(setAssigneesRpc, handlers.setAssignees);
   server.handle(setReviewersRpc, handlers.setReviewers);

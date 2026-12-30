@@ -158,6 +158,7 @@ export const TaskDetailSchema = z.object({
   task: TaskSchema,
   createdAt: z.number(),
   body: z.string(),
+  bodyTruncated: z.boolean().default(false),
   milestone: z.string().nullable(),
   pull: PullFactsSchema.nullable(),
   thread: z.array(RemarkSchema),
@@ -292,6 +293,16 @@ export const setStateRpc = defineRpc({
   input: TargetSchema.extend({
     kind: KindSchema,
     state: z.enum(["open", "closed"]),
+  }),
+  output: resultSchema(z.null()),
+});
+
+export const updateTaskRpc = defineRpc({
+  name: "gitea.update_task",
+  input: TargetSchema.extend({
+    kind: KindSchema,
+    title: z.string().optional(),
+    body: z.string().optional(),
   }),
   output: resultSchema(z.null()),
 });

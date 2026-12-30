@@ -209,3 +209,73 @@ test("searches open items using defaultRepo when query has no repo prefix", asyn
   assert.equal(matches[0].body, "Body 12");
   assert.equal(seen[0].path, "/repos/org/app/issues?state=open&q=login&limit=20&page=1");
 });
+
+test("marks truncated body in detail and protects it on update", async () => {
+  const longBody = "x".repeat(40_001);
+  const normal = setup((url) => {
+    if (url.pathname.endsWith("/issues/7")) return json(raw(7, { body: "short" }));
+    return json([]);
+  });
+  const normalDetail = await normal.tasks.detail(server, "issues", { repo: "a/b", number: 7 });
+  assert.equal(normalDetail.bodyTruncated, false);
+  assert.equal(normalDetail.body, "short");
+
+  const truncated = setup((url, call) => {
+    if (call.method === "PATCH") return { status: 200, total: null, text: "{}" };
+    if (url.pathname.endsWith("/issues/7")) return json(raw(7, { body: longBody }));
+    return json([]);
+  });
+  const truncatedDetail = await truncated.tasks.detail(server, "issues", {
+    repo: "a/b",
+    number: 7,
+  });
+  assert.equal(truncatedDetail.bodyTruncated, true);
+  assert.equal(truncatedDetail.body.includes("内容过长"), true);
+
+  // Reject body updates containing truncation sentinel or targeting truncated remote body
+  const writesBefore = truncated.seen.filter((s) => s.method === "PATCH").length;
+  await assert.rejects(() =>
+    truncated.tasks.update(server, "issues", { repo: "a/b", number: 7 }, { body: truncatedDetail.body }),
+  );
+  await assert.rejects(() =>
+    truncated.tasks.update(server, "issues", { repo: "a/b", number: 7 }, { body: "" }),
+  );
+  await assert.rejects(() =>
+    truncated.tasks.update(server, "issues", { repo: "a/b", number: 7 }, { body: "new text" }),
+  );
+  assert.equal(truncated.seen.filter((s) => s.method === "PATCH").length, writesBefore);
+
+  // Title-only edit on truncated item skips body check and sends only title
+  await truncated.tasks.update(
+    server,
+    "pulls",
+    { repo: "a/b", number: 7 },
+    { title: "  Renamed  " },
+  );
+  const lastPatch = truncated.seen.filter((s) => s.method === "PATCH").pop();
+  assert.deepEqual([lastPatch?.path, lastPatch?.body], [
+    "/repos/a/b/pulls/7",
+    { title: "Renamed" },
+  ]);
+});
+
+test("updates PR/Issue title and allows clearing normal description", async () => {
+  const { tasks, seen } = setup((_url, call) => {
+    if (call.method === "GET") return json(raw(7, { body: "existing body" }));
+    return { status: 200, total: null, text: "{}" };
+  });
+  const at = { repo: "a/b", number: 7 };
+
+  await tasks.update(server, "pulls", at, { title: " New title ", body: "Updated body" });
+  await tasks.update(server, "issues", at, { body: "" });
+  await assert.rejects(() => tasks.update(server, "issues", at, { title: "   " }));
+  await assert.rejects(() => tasks.update(server, "issues", at, {}));
+
+  assert.deepEqual(
+    seen.filter((s) => s.method === "PATCH").map(({ path, body }) => [path, body]),
+    [
+      ["/repos/a/b/pulls/7", { title: "New title", body: "Updated body" }],
+      ["/repos/a/b/issues/7", { body: "" }],
+    ],
+  );
+});

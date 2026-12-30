@@ -1,16 +1,30 @@
-import { openExternalUrl, useRpc, type PluginSurfaceProps } from "@getpaseo/plugin/client";
+import {
+  openExternalUrl,
+  useActionHandler,
+  useActionScope,
+  useRpc,
+  type PluginSurfaceProps,
+} from "@getpaseo/plugin/client";
 import {
   copyText,
   Icon,
   Markdown,
   Modal,
   ScrollView,
+  Shortcut,
   TextInput,
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { useRef, useState } from "react";
+import {
+  Pressable,
+  Text,
+  View,
+  type NativeSyntheticEvent,
+  type TextInput as NativeTextInput,
+  type TextInputKeyPressEventData,
+} from "react-native";
 import { isPull, keyOf, toneOf } from "../shared/helpers";
 import {
   commentRpc,
@@ -19,6 +33,7 @@ import {
   setLabelsRpc,
   setReviewersRpc,
   taskRpc,
+  updateTaskRpc,
   type Check,
   type CheckState,
   type PullFacts,
@@ -28,7 +43,7 @@ import {
 } from "../shared/protocol";
 import { ConfirmStateModal, MergeModal, ReviewModal, StartAgentModal } from "./action-modals";
 import { errorText, giteaKeys, unwrapResult } from "./api";
-import { hairline, hoverFill, isHovered, pressedFill, RADIUS } from "./design";
+import { borderAccent, hairline, hoverFill, isHovered, pressedFill, RADIUS } from "./design";
 import {
   ActionButton,
   CHECK,
@@ -40,12 +55,14 @@ import {
   mergeSummary,
   relativeTime,
   SearchablePickerModal,
+  SegmentedControl,
   SkeletonList,
   stateIconName,
   stateToneColor,
   toneColor,
   UserAvatar,
   VERDICT,
+  WarningBanner,
 } from "./ui-parts";
 
 export type DetailTab = "talk" | "checks";
@@ -157,6 +174,7 @@ export function DetailView({
   const fetchTask = useRpc(taskRpc);
   const fetchRepoFacts = useRpc(repoFactsRpc);
   const submitComment = useRpc(commentRpc);
+  const saveTask = useRpc(updateTaskRpc);
   const saveLabels = useRpc(setLabelsRpc);
   const saveAssignees = useRpc(setAssigneesRpc);
   const saveReviewers = useRpc(setReviewersRpc);
@@ -167,6 +185,12 @@ export function DetailView({
   const [activityOpen, setActivityOpen] = useState(true);
   const [collapsedCards, setCollapsedCards] = useState<Set<string>>(() => new Set());
   const [commentText, setCommentText] = useState(() => drafts.get(keyOf(initialTask)) ?? "");
+  const [editing, setEditing] = useState(false);
+  const [editTab, setEditTab] = useState<"write" | "preview">("write");
+  const [titleDraft, setTitleDraft] = useState("");
+  const [bodyDraft, setBodyDraft] = useState("");
+  const [editError, setEditError] = useState<string | null>(null);
+  const bodyInputRef = useRef<NativeTextInput>(null);
   const [moreOpen, setMoreOpen] = useState(false);
   const [reviewOpen, setReviewOpen] = useState(false);
   const [mergeOpen, setMergeOpen] = useState(false);
@@ -224,6 +248,96 @@ export function DetailView({
     },
     onError: (err) => toast.error(errorText(err)),
   });
+
+  const bodyTruncated = Boolean(detail?.bodyTruncated);
+  const trimmedTitle = titleDraft.trim();
+  const titleChanged = trimmedTitle !== task.title.trim();
+  const bodyChanged = !bodyTruncated && detail !== undefined && bodyDraft !== detail.body;
+  const canSave = Boolean(trimmedTitle) && (titleChanged || bodyChanged);
+
+  const startEditing = (focusBody = false) => {
+    if (!detail) return;
+    setTitleDraft(task.title);
+    setBodyDraft(detail.bodyTruncated ? "" : detail.body);
+    setEditTab("write");
+    setEditError(null);
+    setEditing(true);
+    if (focusBody && !detail.bodyTruncated) {
+      setTimeout(() => bodyInputRef.current?.focus(), 0);
+    }
+  };
+
+  const cancelEditing = () => {
+    setEditing(false);
+    setEditError(null);
+    setEditTab("write");
+  };
+
+  const updateMutation = useMutation({
+    mutationFn: async () =>
+      unwrapResult(
+        await saveTask({
+          kind,
+          repo: task.repo,
+          number: task.number,
+          title: titleChanged ? trimmedTitle : undefined,
+          body: bodyChanged ? bodyDraft : undefined,
+        }),
+      ),
+    onSuccess: async () => {
+      setEditing(false);
+      setEditError(null);
+      setEditTab("write");
+      toast.show("已保存修改", { variant: "success" });
+      await refreshAll();
+    },
+    onError: (err) => setEditError(errorText(err)),
+  });
+
+  const submitEdit = () => {
+    if (updateMutation.isPending) return;
+    if (!trimmedTitle) {
+      setEditError("标题不能为空。");
+      return;
+    }
+    if (!titleChanged && !bodyChanged) return;
+    setEditError(null);
+    updateMutation.mutate();
+  };
+
+  const editScope = useActionScope("gitea-detail-edit", { active: editing });
+  useActionHandler(
+    "edit.save",
+    () => {
+      submitEdit();
+    },
+    { scope: editScope },
+  );
+  useActionHandler(
+    "edit.cancel",
+    () => {
+      cancelEditing();
+    },
+    { scope: editScope },
+  );
+
+  const handleEditorKeyPress = (event: NativeSyntheticEvent<TextInputKeyPressEventData>) => {
+    const native = event.nativeEvent as TextInputKeyPressEventData & {
+      metaKey?: boolean;
+      ctrlKey?: boolean;
+    };
+    if (native.key === "Escape") {
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      cancelEditing();
+      return;
+    }
+    if (native.key === "Enter" && (native.metaKey || native.ctrlKey)) {
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      submitEdit();
+    }
+  };
 
   const updateLabels = useMutation({
     mutationFn: async (names: string[]) => {
@@ -743,19 +857,75 @@ export function DetailView({
         <View style={{ width: "100%", maxWidth: 720, gap: 16 }}>
           {/* Quiet Paseo PullRequestPane Hero */}
           <View style={{ gap: 10 }}>
-            <Text
-              style={{
-                color: theme.colors.foreground,
-                fontSize: fs.lg + 2,
-                fontWeight: "500",
-                lineHeight: (fs.lg + 2) * 1.38,
-              }}
-            >
-              {task.title}{" "}
-              <Text style={{ color: theme.colors.foregroundMuted, fontWeight: "400" }}>
-                #{task.number}
-              </Text>
-            </Text>
+            {editing ? (
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <TextInput
+                  value={titleDraft}
+                  onChangeText={(value) => {
+                    setTitleDraft(value);
+                    if (editError) setEditError(null);
+                  }}
+                  onKeyPress={handleEditorKeyPress}
+                  onSubmitEditing={() => {
+                    if (bodyTruncated) submitEdit();
+                    else bodyInputRef.current?.focus();
+                  }}
+                  placeholder="输入标题…"
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  maxLength={255}
+                  returnKeyType={bodyTruncated ? "done" : "next"}
+                  style={{
+                    flex: 1,
+                    color: theme.colors.foreground,
+                    fontSize: fs.lg,
+                    fontWeight: "500",
+                    backgroundColor: theme.colors.surface1,
+                    borderWidth: 1,
+                    borderColor: borderAccent(theme),
+                    borderRadius: RADIUS.sm,
+                    paddingHorizontal: 11,
+                    paddingVertical: 8,
+                    minWidth: 0,
+                  }}
+                />
+                <Text
+                  style={{
+                    color: theme.colors.foregroundMuted,
+                    fontSize: fs.base,
+                    fontWeight: "400",
+                  }}
+                >
+                  #{task.number}
+                </Text>
+              </View>
+            ) : (
+              <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+                <Text
+                  style={{
+                    flex: 1,
+                    color: theme.colors.foreground,
+                    fontSize: fs.lg + 2,
+                    fontWeight: "500",
+                    lineHeight: (fs.lg + 2) * 1.38,
+                  }}
+                >
+                  {task.title}{" "}
+                  <Text style={{ color: theme.colors.foregroundMuted, fontWeight: "400" }}>
+                    #{task.number}
+                  </Text>
+                </Text>
+                {detail ? (
+                  <ActionButton
+                    theme={theme}
+                    icon="Pencil"
+                    variant="ghost"
+                    size="sm"
+                    accessibilityLabel="编辑标题和描述"
+                    onPress={() => startEditing(false)}
+                  />
+                ) : null}
+              </View>
+            )}
 
             <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
@@ -1029,22 +1199,296 @@ export function DetailView({
                 );
               })() : null}
 
-              {/* Description directly on surface0 — zero outer box */}
-              <View style={{ paddingVertical: 2 }}>
-                {detail.body ? (
-                  <Markdown>{detail.body}</Markdown>
-                ) : (
-                  <Text
-                    style={{
-                      color: theme.colors.foregroundMuted,
-                      fontSize: fs.sm,
-                      fontWeight: "400",
-                    }}
-                  >
-                    暂无描述。
-                  </Text>
-                )}
-              </View>
+              {/* Description — in-place editable with Markdown preview & truncation guard */}
+              {editing ? (
+                <View style={{ gap: 10 }}>
+                  {bodyTruncated ? (
+                    <>
+                      <WarningBanner
+                        theme={theme}
+                        message="正文超过 40,000 字已被截断显示，为防止误覆盖原文，暂不支持在此修改正文；可仅保存标题，或前往 Gitea 网页编辑全文。"
+                        actionLabel="在浏览器编辑"
+                        onAction={() => void openExternalUrl(task.url)}
+                      />
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          flexWrap: "wrap",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                        }}
+                      >
+                        {!layout.compact ? (
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                            {typeof Shortcut === "function" ? (
+                              <>
+                                <Shortcut action="edit.save" />
+                                <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>
+                                  保存
+                                </Text>
+                                <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>
+                                  ·
+                                </Text>
+                                <Shortcut action="edit.cancel" />
+                                <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>
+                                  取消
+                                </Text>
+                              </>
+                            ) : (
+                              <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}>
+                                ⌘↵ 保存 · Esc 取消
+                              </Text>
+                            )}
+                          </View>
+                        ) : (
+                          <View />
+                        )}
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                          <ActionButton
+                            theme={theme}
+                            label="取消"
+                            variant="ghost"
+                            size="sm"
+                            disabled={updateMutation.isPending}
+                            onPress={cancelEditing}
+                          />
+                          <ActionButton
+                            theme={theme}
+                            label="保存标题"
+                            variant="primary"
+                            size="sm"
+                            disabled={!canSave}
+                            loading={updateMutation.isPending}
+                            onPress={submitEdit}
+                          />
+                        </View>
+                      </View>
+                      {editError ? <ErrorBanner theme={theme} message={editError} /> : null}
+                      <View style={{ paddingVertical: 2 }}>
+                        <Markdown>{detail.body}</Markdown>
+                      </View>
+                    </>
+                  ) : (
+                    <>
+                      <View
+                        style={{
+                          borderRadius: RADIUS.lg,
+                          borderWidth: 1,
+                          borderColor: hairline(theme),
+                          backgroundColor: theme.colors.surface1,
+                          overflow: "hidden",
+                        }}
+                      >
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            paddingHorizontal: 10,
+                            paddingVertical: 8,
+                            borderBottomWidth: 1,
+                            borderBottomColor: hairline(theme),
+                          }}
+                        >
+                          <SegmentedControl<"write" | "preview">
+                            theme={theme}
+                            size="sm"
+                            value={editTab}
+                            onChange={setEditTab}
+                            options={[
+                              { value: "write", label: "编辑" },
+                              { value: "preview", label: "预览" },
+                            ]}
+                          />
+                          {bodyDraft.length > 0 ? (
+                            <ActionButton
+                              theme={theme}
+                              label="清空描述"
+                              variant="ghost"
+                              size="sm"
+                              onPress={() => setBodyDraft("")}
+                            />
+                          ) : null}
+                        </View>
+
+                        {editTab === "write" ? (
+                          <TextInput
+                            ref={bodyInputRef}
+                            value={bodyDraft}
+                            onChangeText={(value) => {
+                              setBodyDraft(value);
+                              if (editError) setEditError(null);
+                            }}
+                            onKeyPress={handleEditorKeyPress}
+                            placeholder="输入描述，支持 Markdown（留空将清空描述）…"
+                            placeholderTextColor={theme.colors.foregroundMuted}
+                            multiline
+                            textAlignVertical="top"
+                            style={{
+                              minHeight: 160,
+                              paddingHorizontal: 14,
+                              paddingVertical: 12,
+                              color: theme.colors.foreground,
+                              fontSize: fs.content,
+                            }}
+                          />
+                        ) : (
+                          <View
+                            style={{
+                              minHeight: 160,
+                              paddingHorizontal: 14,
+                              paddingVertical: 12,
+                            }}
+                          >
+                            {bodyDraft.trim() ? (
+                              <Markdown>{bodyDraft}</Markdown>
+                            ) : (
+                              <Text
+                                style={{
+                                  color: theme.colors.foregroundMuted,
+                                  fontSize: fs.sm,
+                                  fontWeight: "400",
+                                }}
+                              >
+                                （预览为空，保存后将清空描述）
+                              </Text>
+                            )}
+                          </View>
+                        )}
+
+                        <View
+                          style={{
+                            paddingHorizontal: 10,
+                            paddingVertical: 8,
+                            borderTopWidth: 1,
+                            borderTopColor: hairline(theme),
+                            flexDirection: "row",
+                            flexWrap: "wrap",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                          }}
+                        >
+                          {!layout.compact ? (
+                            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                              {typeof Shortcut === "function" ? (
+                                <>
+                                  <Shortcut action="edit.save" />
+                                  <Text
+                                    style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}
+                                  >
+                                    保存
+                                  </Text>
+                                  <Text
+                                    style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}
+                                  >
+                                    ·
+                                  </Text>
+                                  <Shortcut action="edit.cancel" />
+                                  <Text
+                                    style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}
+                                  >
+                                    取消
+                                  </Text>
+                                </>
+                              ) : (
+                                <Text
+                                  style={{ color: theme.colors.foregroundMuted, fontSize: fs.sm }}
+                                >
+                                  ⌘↵ 保存 · Esc 取消
+                                </Text>
+                              )}
+                            </View>
+                          ) : (
+                            <View />
+                          )}
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                            <ActionButton
+                              theme={theme}
+                              label="取消"
+                              variant="ghost"
+                              size="sm"
+                              disabled={updateMutation.isPending}
+                              onPress={cancelEditing}
+                            />
+                            <ActionButton
+                              theme={theme}
+                              label="保存"
+                              variant="primary"
+                              size="sm"
+                              disabled={!canSave}
+                              loading={updateMutation.isPending}
+                              onPress={submitEdit}
+                            />
+                          </View>
+                        </View>
+                      </View>
+                      {editError ? <ErrorBanner theme={theme} message={editError} /> : null}
+                    </>
+                  )}
+                </View>
+              ) : (
+                <View style={{ gap: 6, paddingVertical: 2 }}>
+                  {detail.body ? (
+                    <>
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                        }}
+                      >
+                        <Text
+                          style={{
+                            color: theme.colors.foregroundMuted,
+                            fontSize: fs.sm,
+                            fontWeight: "500",
+                          }}
+                        >
+                          描述
+                        </Text>
+                        <ActionButton
+                          theme={theme}
+                          icon="Pencil"
+                          label="编辑"
+                          variant="ghost"
+                          size="sm"
+                          onPress={() => startEditing(true)}
+                        />
+                      </View>
+                      <Markdown>{detail.body}</Markdown>
+                    </>
+                  ) : (
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => startEditing(true)}
+                      style={(state) => ({
+                        alignSelf: "flex-start",
+                        paddingHorizontal: 8,
+                        paddingVertical: 5,
+                        borderRadius: RADIUS.sm,
+                        backgroundColor: state.pressed
+                          ? pressedFill(theme)
+                          : isHovered(state)
+                            ? hoverFill(theme)
+                            : "transparent",
+                      })}
+                    >
+                      <Text
+                        style={{
+                          color: theme.colors.foregroundMuted,
+                          fontSize: fs.sm,
+                          fontWeight: "400",
+                        }}
+                      >
+                        暂无描述，点击添加
+                      </Text>
+                    </Pressable>
+                  )}
+                </View>
+              )}
 
               {/* Paseo Collapsible Activity Section */}
               {detail.hidden > 0 || detail.thread.length > 0 ? (
@@ -1205,6 +1649,17 @@ export function DetailView({
       <Modal title="更多操作" open={moreOpen} onOpenChange={setMoreOpen}>
         <Modal.Content style={{ backgroundColor: theme.colors.surface1 }}>
           <View style={{ gap: 8 }}>
+            {detail ? (
+              <ActionButton
+                theme={theme}
+                icon="Pencil"
+                label="编辑标题和描述"
+                onPress={() => {
+                  setMoreOpen(false);
+                  startEditing(false);
+                }}
+              />
+            ) : null}
             <ActionButton
               theme={theme}
               icon="RefreshCw"

@@ -36,6 +36,7 @@ import type {
   setStateRpc,
   taskRpc,
   tasksRpc,
+  updateTaskRpc,
 } from "../shared/protocol.ts";
 
 const NOT_CONFIGURED_MESSAGE =
@@ -181,6 +182,11 @@ export function createServerHandlers({
     setState: ({ kind, state, repo, number }: RpcInput<typeof setStateRpc>) =>
       settle(async () =>
         done(tasks.setState((await requireServer()).server, kind, { repo, number }, state)),
+      ),
+
+    updateTask: ({ kind, repo, number, title, body }: RpcInput<typeof updateTaskRpc>) =>
+      settle(async () =>
+        done(tasks.update((await requireServer()).server, kind, { repo, number }, { title, body })),
       ),
 
     setLabels: ({ labels, repo, number }: RpcInput<typeof setLabelsRpc>) =>
